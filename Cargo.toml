@@ -1,0 +1,9 @@
+[package]
+name = "hexwm"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+toml = "1.2.3"
+x11rb = { version = "0.13", features = ["randr"] }
