@@ -137,6 +137,7 @@ struct Atoms {
     net_client_list: Atom,
     net_wm_state: Atom,
     net_wm_state_fullscreen: Atom,
+    net_wm_state_demands_attention: Atom,
     net_wm_window_type: Atom,
     net_wm_window_type_dialog: Atom,
     net_wm_window_type_dock: Atom,
@@ -168,6 +169,7 @@ impl Atoms {
             net_client_list: intern(b"_NET_CLIENT_LIST")?,
             net_wm_state: intern(b"_NET_WM_STATE")?,
             net_wm_state_fullscreen: intern(b"_NET_WM_STATE_FULLSCREEN")?,
+            net_wm_state_demands_attention: intern(b"_NET_WM_STATE_DEMANDS_ATTENTION")?,
             net_wm_window_type: intern(b"_NET_WM_WINDOW_TYPE")?,
             net_wm_window_type_dialog: intern(b"_NET_WM_WINDOW_TYPE_DIALOG")?,
             net_wm_window_type_dock: intern(b"_NET_WM_WINDOW_TYPE_DOCK")?,
@@ -235,6 +237,7 @@ struct Wm {
     workspaces: Vec<Workspace>,
     docks: HashMap<Window, Strut>,
     floating: HashSet<Window>,
+    urgent: HashSet<Window>,
     scratchpad: Vec<Window>,
     scratchpad_visible: bool,
     scratchpad_focused: Option<Window>,
@@ -358,6 +361,7 @@ impl Wm {
             workspaces,
             docks: HashMap::new(),
             floating: HashSet::new(),
+            urgent: HashSet::new(),
             scratchpad: Vec::new(),
             scratchpad_visible: false,
             scratchpad_focused: None,
@@ -570,6 +574,7 @@ impl Wm {
             self.atoms.net_client_list,
             self.atoms.net_wm_state,
             self.atoms.net_wm_state_fullscreen,
+            self.atoms.net_wm_state_demands_attention,
             self.atoms.net_wm_window_type,
             self.atoms.net_wm_window_type_dialog,
             self.atoms.net_wm_window_type_dock,
@@ -1250,7 +1255,7 @@ impl Wm {
                 }
             }
 
-            let enter_attrs = ChangeWindowAttributesAux::new().event_mask(EventMask::ENTER_WINDOW);
+            let enter_attrs = ChangeWindowAttributesAux::new().event_mask(EventMask::ENTER_WINDOW | EventMask::PROPERTY_CHANGE);
             for ws_idx in 0..NUM_WORKSPACES {
                 let wins = self.workspaces[ws_idx].clients.clone();
                 for win in wins {
@@ -1264,7 +1269,7 @@ impl Wm {
             eprintln!("[hexwm] Restored {} window(s) after restart", adopted.len());
         }
 
-        let enter_attrs = ChangeWindowAttributesAux::new().event_mask(EventMask::ENTER_WINDOW);
+        let enter_attrs = ChangeWindowAttributesAux::new().event_mask(EventMask::ENTER_WINDOW | EventMask::PROPERTY_CHANGE);
         for &win in &tree.children {
             if win == self.wm_check_win || adopted.contains(&win) {
                 continue;
@@ -1574,7 +1579,7 @@ impl Wm {
         self.workspaces[target_ws].clients.push(ev.window);
         self.set_window_desktop(ev.window, target_ws);
 
-        let attrs = ChangeWindowAttributesAux::new().event_mask(EventMask::ENTER_WINDOW);
+        let attrs = ChangeWindowAttributesAux::new().event_mask(EventMask::ENTER_WINDOW | EventMask::PROPERTY_CHANGE);
         let _ = self.conn.change_window_attributes(ev.window, &attrs);
 
         let ws_is_floating = self.workspaces[target_ws].layout == Layout::Floating;
@@ -1646,6 +1651,135 @@ impl Wm {
         Ok(())
     }
 
+    fn is_focused_win(&self, win: Window) -> bool {
+        if let Some(sp) = self.scratchpad_focused {
+            sp == win
+        } else {
+            self.workspaces[self.current_ws()].focused == Some(win)
+        }
+    }
+
+    fn has_urgency_hint(&self, win: Window) -> bool {
+        self.conn
+            .get_property(false, win, AtomEnum::WM_HINTS, AtomEnum::WM_HINTS, 0, 9)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| r.value32().and_then(|mut it| it.next()))
+            .is_some_and(|flags| (flags & (1 << 8)) != 0)
+    }
+
+    fn clear_urgency_hint(&self, win: Window) {
+        if let Ok(cookie) = self.conn.get_property(
+            false,
+            win,
+            AtomEnum::WM_HINTS,
+            AtomEnum::WM_HINTS,
+            0,
+            9,
+        ) {
+            if let Ok(reply) = cookie.reply() {
+                if let Some(vals) = reply.value32() {
+                    let mut data: Vec<u32> = vals.collect();
+                    if let Some(flags) = data.first_mut() {
+                        if (*flags & (1 << 8)) != 0 {
+                            *flags &= !(1 << 8);
+                            let _ = self.conn.change_property32(
+                                PropMode::REPLACE,
+                                win,
+                                Atom::from(AtomEnum::WM_HINTS),
+                                Atom::from(AtomEnum::WM_HINTS),
+                                &data,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn set_demands_attention(&self, win: Window, enable: bool) {
+        let mut states: Vec<Atom> = self
+            .conn
+            .get_property(
+                false,
+                win,
+                self.atoms.net_wm_state,
+                AtomEnum::ATOM,
+                0,
+                32,
+            )
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| r.value32().map(|it| it.collect()))
+            .unwrap_or_default();
+
+        let atom = self.atoms.net_wm_state_demands_attention;
+        let has = states.contains(&atom);
+        if enable && !has {
+            states.push(atom);
+        } else if !enable && has {
+            states.retain(|&a| a != atom);
+        } else {
+            return;
+        }
+
+        let _ = self.conn.change_property32(
+            PropMode::REPLACE,
+            win,
+            self.atoms.net_wm_state,
+            Atom::from(AtomEnum::ATOM),
+            &states,
+        );
+    }
+
+    fn set_urgent(&mut self, win: Window, urgent: bool) -> Result<(), Box<dyn Error>> {
+        if urgent {
+            if self.is_focused_win(win) {
+                self.clear_urgency_hint(win);
+                self.set_demands_attention(win, false);
+                return Ok(());
+            }
+            let inserted = self.urgent.insert(win);
+            self.set_demands_attention(win, true);
+            let _ = self.conn.change_window_attributes(
+                win,
+                &ChangeWindowAttributesAux::new().border_pixel(self.config.urgent_color()),
+            );
+            if inserted && self.config.smart_borders {
+                if let Some(ws_idx) = self.find_client_ws(win) {
+                    if let Some(mon_idx) = self.find_monitor_for_ws(ws_idx) {
+                        self.tile_monitor(mon_idx)?;
+                    }
+                }
+            }
+        } else if self.urgent.remove(&win) {
+            self.clear_urgency_hint(win);
+            self.set_demands_attention(win, false);
+            let color = if self.is_focused_win(win) {
+                let cur_ws = self.current_ws();
+                if self.scratchpad_focused == Some(win) || self.is_floating_on(cur_ws, win) {
+                    self.config.float_active_color()
+                } else {
+                    self.config.active_color()
+                }
+            } else {
+                self.config.inactive_color()
+            };
+            let _ = self.conn.change_window_attributes(
+                win,
+                &ChangeWindowAttributesAux::new().border_pixel(color),
+            );
+            if self.config.smart_borders {
+                if let Some(ws_idx) = self.find_client_ws(win) {
+                    if let Some(mon_idx) = self.find_monitor_for_ws(ws_idx) {
+                        self.tile_monitor(mon_idx)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn on_property_notify(&mut self, ev: PropertyNotifyEvent) -> Result<(), Box<dyn Error>> {
         if self.docks.contains_key(&ev.window)
             && (ev.atom == self.atoms.net_wm_strut_partial || ev.atom == self.atoms.net_wm_strut)
@@ -1654,6 +1788,11 @@ impl Wm {
             self.docks.insert(ev.window, strut);
             self.recompute_struts()?;
             self.tile_all()?;
+        } else if ev.atom == Atom::from(AtomEnum::WM_HINTS)
+            && (self.find_client_ws(ev.window).is_some() || self.scratchpad.contains(&ev.window))
+        {
+            let urgent = self.has_urgency_hint(ev.window);
+            self.set_urgent(ev.window, urgent)?;
         }
         Ok(())
     }
@@ -1726,6 +1865,21 @@ impl Wm {
                         _ => return Ok(()),
                     };
                     self.set_fullscreen(ev.window, enable)?;
+                }
+            }
+            if prop1 == self.atoms.net_wm_state_demands_attention
+                || prop2 == self.atoms.net_wm_state_demands_attention
+            {
+                if self.find_client_ws(ev.window).is_some() || self.scratchpad.contains(&ev.window)
+                {
+                    let is_urg = self.urgent.contains(&ev.window);
+                    let enable = match action {
+                        0 => false,
+                        1 => true,
+                        2 => !is_urg,
+                        _ => return Ok(()),
+                    };
+                    self.set_urgent(ev.window, enable)?;
                 }
             }
         } else if ev.type_ == self.atoms.net_current_desktop {
@@ -2491,6 +2645,7 @@ impl Wm {
         }
 
         self.floating.remove(&win);
+        self.urgent.remove(&win);
         if self.drag.as_ref().is_some_and(|d| d.win == win) {
             self.drag = None;
         }
@@ -2558,9 +2713,24 @@ impl Wm {
             self.workspaces[cur_ws].focused = target;
         }
 
+        if let Some(win) = target {
+            if self.urgent.remove(&win) {
+                self.clear_urgency_hint(win);
+                self.set_demands_attention(win, false);
+                if self.config.smart_borders {
+                    if let Some(ws_idx) = self.find_client_ws(win) {
+                        if let Some(mon_idx) = self.find_monitor_for_ws(ws_idx) {
+                            self.tile_monitor(mon_idx)?;
+                        }
+                    }
+                }
+            }
+        }
+
         let col_active = self.config.active_color();
         let col_float = self.config.float_active_color();
         let col_inactive = self.config.inactive_color();
+        let col_urgent = self.config.urgent_color();
 
         for mon in &self.monitors {
             let ws = &self.workspaces[mon.current_ws];
@@ -2572,6 +2742,8 @@ impl Wm {
                     } else {
                         col_active
                     }
+                } else if self.urgent.contains(&win) {
+                    col_urgent
                 } else {
                     col_inactive
                 };
@@ -2586,6 +2758,8 @@ impl Wm {
             for &win in &self.scratchpad {
                 let color = if Some(win) == target {
                     col_float
+                } else if self.urgent.contains(&win) {
+                    col_urgent
                 } else {
                     col_inactive
                 };
@@ -2779,9 +2953,15 @@ impl Wm {
 
                 let n = tiled.len();
                 if n == 1 {
-                    let w = ww.saturating_sub(2 * gap + 2 * border).max(1);
-                    let h = wh.saturating_sub(2 * gap + 2 * border).max(1);
-                    self.place_window(tiled[0], wx + gap as i32, wy + gap as i32, w, h)?;
+                    let b = if self.config.smart_borders && !self.urgent.contains(&tiled[0]) {
+                        0
+                    } else {
+                        border
+                    };
+                    let g = if self.config.smart_gaps { 0 } else { gap };
+                    let w = ww.saturating_sub(2 * g + 2 * b).max(1);
+                    let h = wh.saturating_sub(2 * g + 2 * b).max(1);
+                    self.place_window(tiled[0], wx + g as i32, wy + g as i32, w, h, b)?;
                 } else if n > 1 {
                     let master_area_w = ((ww as f32) * ws.master_ratio) as u32;
                     let master_w = master_area_w
@@ -2794,6 +2974,7 @@ impl Wm {
                         wy + gap as i32,
                         master_w,
                         master_h,
+                        border,
                     )?;
 
                     let stack_count = (n - 1) as u32;
@@ -2807,7 +2988,7 @@ impl Wm {
                     for (i, &win) in tiled[1..].iter().enumerate() {
                         let y = wy + (gap + (i as u32) * (cell_h + gap)) as i32;
                         let h = cell_h.saturating_sub(2 * border).max(1);
-                        self.place_window(win, stack_x, y, stack_w, h)?;
+                        self.place_window(win, stack_x, y, stack_w, h, border)?;
                     }
                 }
 
@@ -2830,10 +3011,16 @@ impl Wm {
                     .filter(|w| !self.floating.contains(w))
                     .collect();
 
-                let w = ww.saturating_sub(2 * gap + 2 * border).max(1);
-                let h = wh.saturating_sub(2 * gap + 2 * border).max(1);
+                let g = if self.config.smart_gaps { 0 } else { gap };
                 for &win in &tiled {
-                    self.place_window(win, wx + gap as i32, wy + gap as i32, w, h)?;
+                    let b = if self.config.smart_borders && !self.urgent.contains(&win) {
+                        0
+                    } else {
+                        border
+                    };
+                    let w = ww.saturating_sub(2 * g + 2 * b).max(1);
+                    let h = wh.saturating_sub(2 * g + 2 * b).max(1);
+                    self.place_window(win, wx + g as i32, wy + g as i32, w, h, b)?;
                 }
 
                 let top_tiled = ws
@@ -2902,13 +3089,14 @@ impl Wm {
         y: i32,
         w: u32,
         h: u32,
+        border_width: u32,
     ) -> Result<(), Box<dyn Error>> {
         let aux = ConfigureWindowAux::new()
             .x(x)
             .y(y)
             .width(w)
             .height(h)
-            .border_width(self.config.border_width);
+            .border_width(border_width);
         let _ = self.conn.configure_window(win, &aux);
         Ok(())
     }

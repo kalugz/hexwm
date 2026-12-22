@@ -12,12 +12,15 @@ launcher = "rofi -show drun"
 
 gap = 8
 border_width = 2
+smart_borders = true
+smart_gaps = false
 master_ratio = 0.55
 master_step = 0.05
 
 border_active = "#7aa2f7"
 border_float_active = "#e0af68"
 border_inactive = "#414868"
+border_urgent = "#f7768e"
 
 autostart = [
     # "picom -b",
@@ -59,11 +62,14 @@ pub struct Config {
     pub launcher: String,
     pub gap: u32,
     pub border_width: u32,
+    pub smart_borders: bool,
+    pub smart_gaps: bool,
     pub master_ratio: f32,
     pub master_step: f32,
     pub border_active: String,
     pub border_float_active: String,
     pub border_inactive: String,
+    pub border_urgent: String,
     pub autostart: Vec<String>,
     pub binds: Vec<KeyBind>,
     pub rules: Vec<WindowRule>,
@@ -77,11 +83,14 @@ impl Default for Config {
             launcher: "rofi -show drun".into(),
             gap: 8,
             border_width: 2,
+            smart_borders: true,
+            smart_gaps: false,
             master_ratio: 0.55,
             master_step: 0.05,
             border_active: "#7aa2f7".into(),
             border_float_active: "#e0af68".into(),
             border_inactive: "#414868".into(),
+            border_urgent: "#f7768e".into(),
             autostart: Vec::new(),
             binds: Vec::new(),
             rules: Vec::new(),
@@ -166,6 +175,10 @@ impl Config {
 
     pub fn inactive_color(&self) -> u32 {
         parse_hex_color(&self.border_inactive, 0x414868)
+    }
+
+    pub fn urgent_color(&self) -> u32 {
+        parse_hex_color(&self.border_urgent, 0xf7768e)
     }
 }
 
