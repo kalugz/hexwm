@@ -16,7 +16,7 @@ fn ipc_socket_path() -> PathBuf {
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
-        eprintln!("Usage: hexwmctl <reload|restart|layout [tiling|monocle|floating|next]|layout-tag|status|workspace <1-9>|focus <next|prev>|scratchpad|close|quit>");
+        eprintln!("Usage: hexwmctl <reload|restart|layout [tiling|monocle|floating|next]|layout-tag|status|workspace <1-9>|focus <next|prev>|scratchpad [name]|close|quit>");
         process::exit(1);
     }
 

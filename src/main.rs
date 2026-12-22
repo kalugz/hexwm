@@ -126,6 +126,18 @@ struct MatchedRule {
     fullscreen: Option<bool>,
 }
 
+struct ScratchpadBind {
+    mods: ModMask,
+    keycode: Keycode,
+    name: String,
+}
+
+struct NamedScratchpadState {
+    win: Option<Window>,
+    visible: bool,
+    spawning_since: Option<std::time::Instant>,
+}
+
 struct Atoms {
     wm_protocols: Atom,
     wm_delete_window: Atom,
@@ -241,10 +253,12 @@ struct Wm {
     scratchpad: Vec<Window>,
     scratchpad_visible: bool,
     scratchpad_focused: Option<Window>,
+    named_scratchpads: HashMap<String, NamedScratchpadState>,
     drag: Option<DragState>,
     ignore_unmap: HashMap<Window, usize>,
     keys: Keys,
     custom_binds: Vec<CustomBind>,
+    scratchpad_binds: Vec<ScratchpadBind>,
     atoms: Atoms,
     ipc_rx: Option<Receiver<(String, mpsc::Sender<String>)>>,
     ipc_path: PathBuf,
@@ -321,6 +335,7 @@ impl Wm {
         };
 
         let custom_binds = resolve_custom_binds(&conn, &config);
+        let scratchpad_binds = resolve_scratchpad_binds(&conn, &config);
 
         let rects = detect_monitors(&conn, root, screen_w, screen_h);
         let monitors: Vec<Monitor> = rects
@@ -365,10 +380,12 @@ impl Wm {
             scratchpad: Vec::new(),
             scratchpad_visible: false,
             scratchpad_focused: None,
+            named_scratchpads: HashMap::new(),
             drag: None,
             ignore_unmap: HashMap::new(),
             keys,
             custom_binds,
+            scratchpad_binds,
             atoms,
             ipc_rx: None,
             ipc_path,
@@ -517,6 +534,11 @@ impl Wm {
                     ws.layout.as_str(),
                     ws.clients.len(),
                     self.scratchpad.len()
+                        + self
+                            .named_scratchpads
+                            .values()
+                            .filter(|s| s.win.is_some())
+                            .count()
                 )
             }
             ["workspace", n] => match n.parse::<usize>() {
@@ -543,6 +565,10 @@ impl Wm {
                 Ok(()) => "ok".into(),
                 Err(e) => format!("err: {}", e),
             },
+            ["scratchpad", name] => match self.toggle_named_scratchpad(name) {
+                Ok(()) => "ok".into(),
+                Err(e) => format!("err: {}", e),
+            },
             ["close"] => match self.close_focused() {
                 Ok(()) => "ok".into(),
                 Err(e) => format!("err: {}", e),
@@ -556,7 +582,7 @@ impl Wm {
                 self.running = false;
                 "ok".into()
             }
-            ["help"] => "commands: reload | restart | layout [tiling|monocle|floating|next] | layout-tag | status | workspace <1-9> | focus <next|prev> | scratchpad | close | quit".into(),
+            ["help"] => "commands: reload | restart | layout [tiling|monocle|floating|next] | layout-tag | status | workspace <1-9> | focus <next|prev> | scratchpad [name] | close | quit".into(),
             _ => format!("err: unknown command '{}'", cmd),
         }
     }
@@ -677,6 +703,7 @@ impl Wm {
             .iter()
             .flat_map(|ws| ws.clients.iter().copied())
             .chain(self.scratchpad.iter().copied())
+            .chain(self.named_scratchpads.values().filter_map(|s| s.win))
             .collect();
 
         self.conn.change_property32(
@@ -898,6 +925,10 @@ impl Wm {
             bindings.push((bind.mods, bind.keycode));
         }
 
+        for bind in &self.scratchpad_binds {
+            bindings.push((bind.mods, bind.keycode));
+        }
+
         let ignored = [
             ModMask::from(0u16),
             ModMask::LOCK,
@@ -1040,6 +1071,7 @@ impl Wm {
         };
         self.config = new_config;
         self.custom_binds = resolve_custom_binds(&self.conn, &self.config);
+        self.scratchpad_binds = resolve_scratchpad_binds(&self.conn, &self.config);
 
         self.conn.ungrab_key(0, self.root, ModMask::ANY)?;
         self.conn
@@ -1107,6 +1139,16 @@ impl Wm {
             "floating {}",
             if floating.is_empty() { "-" } else { &floating }
         ));
+        for (name, st) in &self.named_scratchpads {
+            if let Some(win) = st.win {
+                lines.push(format!(
+                    "named_sp {} {} {}",
+                    if st.visible { 1 } else { 0 },
+                    win,
+                    name
+                ));
+            }
+        }
         let sp_clients = self
             .scratchpad
             .iter()
@@ -1245,13 +1287,33 @@ impl Wm {
                         }
                         if *foc_s != "-" {
                             if let Ok(w) = foc_s.parse::<Window>() {
-                                if self.scratchpad.contains(&w) {
+                                if self.is_any_scratchpad(w) {
                                     self.scratchpad_focused = Some(w);
                                 }
                             }
                         }
                     }
-                    _ => {}
+                    _ => {
+                        if let Some(rest) = line.strip_prefix("named_sp ") {
+                            let mut sp_parts = rest.splitn(3, ' ');
+                            if let (Some(vis_s), Some(win_s), Some(name)) =
+                                (sp_parts.next(), sp_parts.next(), sp_parts.next())
+                            {
+                                if let Ok(win) = win_s.parse::<Window>() {
+                                    if alive.contains(&win) && adopted.insert(win) {
+                                        self.named_scratchpads.insert(
+                                            name.to_string(),
+                                            NamedScratchpadState {
+                                                win: Some(win),
+                                                visible: vis_s == "1",
+                                                spawning_since: None,
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1264,6 +1326,14 @@ impl Wm {
                 }
             }
             for &win in &self.scratchpad {
+                let _ = self.conn.change_window_attributes(win, &enter_attrs);
+            }
+            let named_wins: Vec<Window> = self
+                .named_scratchpads
+                .values()
+                .filter_map(|s| s.win)
+                .collect();
+            for win in named_wins {
                 let _ = self.conn.change_window_attributes(win, &enter_attrs);
             }
             eprintln!("[hexwm] Restored {} window(s) after restart", adopted.len());
@@ -1334,7 +1404,7 @@ impl Wm {
                                 }
                                 self.focus(Some(ev.event))?;
                             }
-                        } else if self.scratchpad_visible && self.scratchpad.contains(&ev.event) {
+                        } else if self.is_any_visible_scratchpad(ev.event) {
                             self.focus(Some(ev.event))?;
                         }
                     }
@@ -1552,6 +1622,51 @@ impl Wm {
                 self.toggle_scratchpad()?;
             }
             self.focus(Some(ev.window))?;
+            return Ok(());
+        }
+
+        if let Some(sp_name) = self.find_named_scratchpad_by_win(ev.window) {
+            let (wf, hf) = self
+                .config
+                .scratchpads
+                .iter()
+                .find(|s| s.name == sp_name)
+                .map(|s| (s.width, s.height))
+                .unwrap_or((0.65, 0.65));
+            self.place_named_scratchpad(self.focused_mon, ev.window, wf, hf);
+            if let Some(st) = self.named_scratchpads.get_mut(&sp_name) {
+                st.visible = true;
+            }
+            self.conn.map_window(ev.window)?;
+            self.focus(Some(ev.window))?;
+            return Ok(());
+        }
+
+        if let Some(sp_name) = self.match_named_scratchpad(ev.window) {
+            let (wf, hf) = self
+                .config
+                .scratchpads
+                .iter()
+                .find(|s| s.name == sp_name)
+                .map(|s| (s.width, s.height))
+                .unwrap_or((0.65, 0.65));
+            self.named_scratchpads.insert(
+                sp_name.clone(),
+                NamedScratchpadState {
+                    win: Some(ev.window),
+                    visible: true,
+                    spawning_since: None,
+                },
+            );
+            let attrs = ChangeWindowAttributesAux::new()
+                .event_mask(EventMask::ENTER_WINDOW | EventMask::PROPERTY_CHANGE);
+            let _ = self.conn.change_window_attributes(ev.window, &attrs);
+            self.set_window_desktop(ev.window, 0xFFFF_FFFF);
+            self.place_named_scratchpad(self.focused_mon, ev.window, wf, hf);
+            self.update_client_list()?;
+            self.conn.map_window(ev.window)?;
+            self.focus(Some(ev.window))?;
+            eprintln!("[hexwm] Attached 0x{:x} to scratchpad '{}'", ev.window, sp_name);
             return Ok(());
         }
 
@@ -1789,7 +1904,7 @@ impl Wm {
             self.recompute_struts()?;
             self.tile_all()?;
         } else if ev.atom == Atom::from(AtomEnum::WM_HINTS)
-            && (self.find_client_ws(ev.window).is_some() || self.scratchpad.contains(&ev.window))
+            && (self.find_client_ws(ev.window).is_some() || self.is_any_scratchpad(ev.window))
         {
             let urgent = self.has_urgency_hint(ev.window);
             self.set_urgent(ev.window, urgent)?;
@@ -1823,7 +1938,7 @@ impl Wm {
         }
         if mask & u16::from(ConfigWindow::BORDER_WIDTH) != 0 {
             let is_managed =
-                self.find_client_ws(ev.window).is_some() || self.scratchpad.contains(&ev.window);
+                self.find_client_ws(ev.window).is_some() || self.is_any_scratchpad(ev.window);
             let bw = if is_managed {
                 self.config.border_width
             } else {
@@ -1870,7 +1985,7 @@ impl Wm {
             if prop1 == self.atoms.net_wm_state_demands_attention
                 || prop2 == self.atoms.net_wm_state_demands_attention
             {
-                if self.find_client_ws(ev.window).is_some() || self.scratchpad.contains(&ev.window)
+                if self.find_client_ws(ev.window).is_some() || self.is_any_scratchpad(ev.window)
                 {
                     let is_urg = self.urgent.contains(&ev.window);
                     let enable = match action {
@@ -1913,7 +2028,7 @@ impl Wm {
             return Ok(());
         }
 
-        if self.scratchpad_visible && self.scratchpad.contains(&win) {
+        if self.is_any_visible_scratchpad(win) {
             let mode = if ev.detail == u8::from(ButtonIndex::M1) {
                 DragMode::Move
             } else if ev.detail == u8::from(ButtonIndex::M3) {
@@ -2160,6 +2275,18 @@ impl Wm {
             }
         }
 
+        if let Some(name) = self
+            .scratchpad_binds
+            .iter()
+            .find(|b| ev.detail == b.keycode && clean_state == u16::from(b.mods))
+            .map(|b| b.name.clone())
+        {
+            if let Err(err) = self.toggle_named_scratchpad(&name) {
+                eprintln!("[hexwm] Scratchpad '{}' failed: {}", name, err);
+            }
+            return Ok(());
+        }
+
         let mod_mask = self.config.mod_mask();
         let mod_only = u16::from(mod_mask);
         let mod_shift = u16::from(mod_mask | ModMask::SHIFT);
@@ -2320,6 +2447,189 @@ impl Wm {
         self.set_layout(next)
     }
 
+    fn find_named_scratchpad_by_win(&self, win: Window) -> Option<String> {
+        self.named_scratchpads
+            .iter()
+            .find(|(_, st)| st.win == Some(win))
+            .map(|(name, _)| name.clone())
+    }
+
+    fn is_named_scratchpad_visible(&self, win: Window) -> bool {
+        self.named_scratchpads
+            .values()
+            .any(|st| st.visible && st.win == Some(win))
+    }
+
+    fn is_any_scratchpad(&self, win: Window) -> bool {
+        self.scratchpad.contains(&win) || self.find_named_scratchpad_by_win(win).is_some()
+    }
+
+    fn is_any_visible_scratchpad(&self, win: Window) -> bool {
+        (self.scratchpad_visible && self.scratchpad.contains(&win))
+            || self.is_named_scratchpad_visible(win)
+    }
+
+    fn visible_scratchpad_windows(&self) -> Vec<Window> {
+        let mut wins = Vec::new();
+        if self.scratchpad_visible {
+            wins.extend(self.scratchpad.iter().copied());
+        }
+        for st in self.named_scratchpads.values() {
+            if st.visible {
+                if let Some(w) = st.win {
+                    wins.push(w);
+                }
+            }
+        }
+        wins
+    }
+
+    fn match_named_scratchpad(&self, win: Window) -> Option<String> {
+        if self.config.scratchpads.is_empty() {
+            return None;
+        }
+        let (instance, class) = self.get_window_class(win);
+        let title = self.get_window_title(win);
+        let inst_l = instance.to_lowercase();
+        let class_l = class.to_lowercase();
+        let title_l = title.to_lowercase();
+
+        for sp in &self.config.scratchpads {
+            if self
+                .named_scratchpads
+                .get(&sp.name)
+                .is_some_and(|st| st.win.is_some())
+            {
+                continue;
+            }
+            if sp.class.is_none() && sp.title.is_none() {
+                let recently_spawned = self
+                    .named_scratchpads
+                    .get(&sp.name)
+                    .and_then(|st| st.spawning_since)
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(5));
+                if recently_spawned {
+                    return Some(sp.name.clone());
+                }
+                continue;
+            }
+            if let Some(ref c) = sp.class {
+                let needle = c.to_lowercase();
+                if !inst_l.contains(&needle) && !class_l.contains(&needle) {
+                    continue;
+                }
+            }
+            if let Some(ref t) = sp.title {
+                let needle = t.to_lowercase();
+                if !title_l.contains(&needle) {
+                    continue;
+                }
+            }
+            return Some(sp.name.clone());
+        }
+        None
+    }
+
+    fn place_named_scratchpad(
+        &self,
+        mon_idx: usize,
+        win: Window,
+        width_frac: f32,
+        height_frac: f32,
+    ) {
+        let (wx, wy, ww, wh) = self.monitors[mon_idx].work_area();
+        let gap = self.config.gap;
+        let border = self.config.border_width;
+        let max_w = ww.saturating_sub(2 * gap + 2 * border).max(80);
+        let max_h = wh.saturating_sub(2 * gap + 2 * border).max(60);
+        let w = (((ww as f32) * width_frac.clamp(0.15, 0.98)) as u32)
+            .clamp(240.min(max_w), max_w);
+        let h = (((wh as f32) * height_frac.clamp(0.15, 0.98)) as u32)
+            .clamp(180.min(max_h), max_h);
+        let x = wx + (ww.saturating_sub(w + 2 * border) / 2) as i32;
+        let y = wy + (wh.saturating_sub(h + 2 * border) / 2) as i32;
+
+        let aux = ConfigureWindowAux::new()
+            .x(x)
+            .y(y)
+            .width(w)
+            .height(h)
+            .border_width(border)
+            .stack_mode(StackMode::ABOVE);
+        let _ = self.conn.configure_window(win, &aux);
+    }
+
+    fn toggle_named_scratchpad(&mut self, name: &str) -> Result<(), Box<dyn Error>> {
+        let Some(sp_cfg) = self
+            .config
+            .scratchpads
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(name))
+            .cloned()
+        else {
+            return Err(format!("unknown scratchpad '{}'", name).into());
+        };
+
+        let existing = self
+            .named_scratchpads
+            .get(&sp_cfg.name)
+            .and_then(|st| st.win.map(|w| (w, st.visible)));
+
+        if let Some((win, visible)) = existing {
+            if visible {
+                *self.ignore_unmap.entry(win).or_insert(0) += 1;
+                let _ = self.conn.unmap_window(win);
+                if let Some(st) = self.named_scratchpads.get_mut(&sp_cfg.name) {
+                    st.visible = false;
+                }
+                if self.scratchpad_focused == Some(win) {
+                    self.scratchpad_focused = None;
+                    let cur_ws = self.current_ws();
+                    let next = self
+                        .visible_scratchpad_windows()
+                        .last()
+                        .copied()
+                        .or(self.workspaces[cur_ws].focused)
+                        .or_else(|| self.workspaces[cur_ws].clients.first().copied());
+                    self.focus(next)?;
+                }
+            } else {
+                self.place_named_scratchpad(self.focused_mon, win, sp_cfg.width, sp_cfg.height);
+                let _ = self.conn.map_window(win);
+                if let Some(st) = self.named_scratchpads.get_mut(&sp_cfg.name) {
+                    st.visible = true;
+                }
+                self.focus(Some(win))?;
+            }
+            return Ok(());
+        }
+
+        let recently_spawned = self
+            .named_scratchpads
+            .get(&sp_cfg.name)
+            .and_then(|st| st.spawning_since)
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+        if recently_spawned {
+            return Ok(());
+        }
+
+        if sp_cfg.cmd.trim().is_empty() {
+            return Err(format!("scratchpad '{}' has empty cmd", sp_cfg.name).into());
+        }
+
+        self.named_scratchpads.insert(
+            sp_cfg.name.clone(),
+            NamedScratchpadState {
+                win: None,
+                visible: false,
+                spawning_since: Some(std::time::Instant::now()),
+            },
+        );
+        spawn_shell(&sp_cfg.cmd);
+        eprintln!("[hexwm] Spawning scratchpad '{}': {}", sp_cfg.name, sp_cfg.cmd);
+        Ok(())
+    }
+
     fn toggle_scratchpad(&mut self) -> Result<(), Box<dyn Error>> {
         if self.scratchpad.is_empty() {
             return Ok(());
@@ -2352,6 +2662,13 @@ impl Wm {
     fn move_to_scratchpad(&mut self) -> Result<(), Box<dyn Error>> {
         if let Some(win) = self.scratchpad_focused {
             self.scratchpad.retain(|&w| w != win);
+            if let Some(sp_name) = self.find_named_scratchpad_by_win(win) {
+                if let Some(st) = self.named_scratchpads.get_mut(&sp_name) {
+                    st.win = None;
+                    st.visible = false;
+                    st.spawning_since = None;
+                }
+            }
             self.scratchpad_focused = None;
             if self.scratchpad.is_empty() {
                 self.scratchpad_visible = false;
@@ -2671,6 +2988,27 @@ impl Wm {
             return Ok(());
         }
 
+        if let Some(sp_name) = self.find_named_scratchpad_by_win(win) {
+            if let Some(st) = self.named_scratchpads.get_mut(&sp_name) {
+                st.win = None;
+                st.visible = false;
+                st.spawning_since = None;
+            }
+            self.update_client_list()?;
+            if self.scratchpad_focused == Some(win) {
+                self.scratchpad_focused = None;
+                let cur_ws = self.current_ws();
+                let next = self
+                    .visible_scratchpad_windows()
+                    .last()
+                    .copied()
+                    .or(self.workspaces[cur_ws].focused)
+                    .or_else(|| self.workspaces[cur_ws].clients.first().copied());
+                self.focus(next)?;
+            }
+            return Ok(());
+        }
+
         let Some(ws_idx) = self.find_client_ws(win) else {
             return Ok(());
         };
@@ -2705,7 +3043,7 @@ impl Wm {
 
     fn focus(&mut self, target: Option<Window>) -> Result<(), Box<dyn Error>> {
         let cur_ws = self.current_ws();
-        let is_sp = target.is_some_and(|w| self.scratchpad.contains(&w));
+        let is_sp = target.is_some_and(|w| self.is_any_scratchpad(w));
         if is_sp {
             self.scratchpad_focused = target;
         } else {
@@ -2754,20 +3092,18 @@ impl Wm {
             }
         }
 
-        if self.scratchpad_visible {
-            for &win in &self.scratchpad {
-                let color = if Some(win) == target {
-                    col_float
-                } else if self.urgent.contains(&win) {
-                    col_urgent
-                } else {
-                    col_inactive
-                };
-                let _ = self.conn.change_window_attributes(
-                    win,
-                    &ChangeWindowAttributesAux::new().border_pixel(color),
-                );
-            }
+        for win in self.visible_scratchpad_windows() {
+            let color = if Some(win) == target {
+                col_float
+            } else if self.urgent.contains(&win) {
+                col_urgent
+            } else {
+                col_inactive
+            };
+            let _ = self.conn.change_window_attributes(
+                win,
+                &ChangeWindowAttributesAux::new().border_pixel(color),
+            );
         }
 
         if let Some(win) = target {
@@ -2786,13 +3122,11 @@ impl Wm {
                         );
                     }
                 }
-                if self.scratchpad_visible {
-                    for &sp in &self.scratchpad {
-                        let _ = self.conn.configure_window(
-                            sp,
-                            &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
-                        );
-                    }
+                for sp in self.visible_scratchpad_windows() {
+                    let _ = self.conn.configure_window(
+                        sp,
+                        &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+                    );
                 }
             } else if is_sp
                 || (self.is_floating_on(cur_ws, win)
@@ -3055,15 +3389,13 @@ impl Wm {
             }
         }
 
-        if self.scratchpad_visible {
-            for &win in &self.scratchpad {
-                let _ = self.conn.configure_window(
-                    win,
-                    &ConfigureWindowAux::new()
-                        .border_width(border)
-                        .stack_mode(StackMode::ABOVE),
-                );
-            }
+        for win in self.visible_scratchpad_windows() {
+            let _ = self.conn.configure_window(
+                win,
+                &ConfigureWindowAux::new()
+                    .border_width(border)
+                    .stack_mode(StackMode::ABOVE),
+            );
         }
 
         if let Some(fs_win) = ws.fullscreen {
@@ -3181,6 +3513,38 @@ fn resolve_custom_binds(conn: &RustConnection, config: &Config) -> Vec<CustomBin
             mods: config.parse_mods(&b.mods),
             keycode,
             exec: b.exec.clone(),
+        });
+    }
+    resolved
+}
+
+fn resolve_scratchpad_binds(conn: &RustConnection, config: &Config) -> Vec<ScratchpadBind> {
+    let mut resolved = Vec::new();
+    for sp in &config.scratchpads {
+        let Some(ref key_name) = sp.key else {
+            continue;
+        };
+        if sp.name.trim().is_empty() || key_name.trim().is_empty() {
+            continue;
+        }
+        let Some(keysym) = parse_keysym(key_name) else {
+            eprintln!(
+                "[hexwm] Unknown key '{}' for scratchpad '{}', skipping",
+                key_name, sp.name
+            );
+            continue;
+        };
+        let Some(keycode) = keysym_to_keycode(conn, keysym) else {
+            eprintln!(
+                "[hexwm] Key '{}' for scratchpad '{}' not found in keymap, skipping",
+                key_name, sp.name
+            );
+            continue;
+        };
+        resolved.push(ScratchpadBind {
+            mods: config.parse_mods(&sp.mods),
+            keycode,
+            name: sp.name.clone(),
         });
     }
     resolved

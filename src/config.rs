@@ -35,6 +35,15 @@ autostart = [
 # [[rules]]
 # class = "pavucontrol"
 # floating = true
+
+# [[scratchpads]]
+# name = "term"
+# cmd = "st -c scratchpad-term"
+# class = "scratchpad-term"
+# mods = ["mod"]
+# key = "grave"
+# width = 0.70
+# height = 0.65
 "##;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -52,6 +61,29 @@ pub struct WindowRule {
     pub floating: Option<bool>,
     pub workspace: Option<usize>,
     pub fullscreen: Option<bool>,
+}
+
+fn default_sp_width() -> f32 {
+    0.65
+}
+
+fn default_sp_height() -> f32 {
+    0.65
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ScratchpadConfig {
+    pub name: String,
+    pub cmd: String,
+    pub class: Option<String>,
+    pub title: Option<String>,
+    #[serde(default)]
+    pub mods: Vec<String>,
+    pub key: Option<String>,
+    #[serde(default = "default_sp_width")]
+    pub width: f32,
+    #[serde(default = "default_sp_height")]
+    pub height: f32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -73,6 +105,7 @@ pub struct Config {
     pub autostart: Vec<String>,
     pub binds: Vec<KeyBind>,
     pub rules: Vec<WindowRule>,
+    pub scratchpads: Vec<ScratchpadConfig>,
 }
 
 impl Default for Config {
@@ -94,6 +127,7 @@ impl Default for Config {
             autostart: Vec::new(),
             binds: Vec::new(),
             rules: Vec::new(),
+            scratchpads: Vec::new(),
         }
     }
 }
