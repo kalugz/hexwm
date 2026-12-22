@@ -155,6 +155,7 @@ struct Workspace {
     fullscreen: Option<Window>,
     master_ratio: f32,
     layout: Layout,
+    home_mon: Option<usize>,
 }
 
 impl Workspace {
@@ -165,6 +166,7 @@ impl Workspace {
             fullscreen: None,
             master_ratio,
             layout: Layout::Tiling,
+            home_mon: None,
         }
     }
 }
@@ -172,6 +174,7 @@ impl Workspace {
 enum DragMode {
     Move,
     Resize,
+    TileMove,
 }
 
 struct DragState {
@@ -288,9 +291,12 @@ impl Wm {
             .collect();
 
         let ratio = config.master_ratio.clamp(0.2, 0.8);
-        let workspaces = (0..NUM_WORKSPACES)
+        let mut workspaces: Vec<Workspace> = (0..NUM_WORKSPACES)
             .map(|_| Workspace::new(ratio))
             .collect();
+        for (i, mon) in monitors.iter().enumerate() {
+            workspaces[mon.current_ws].home_mon = Some(i);
+        }
 
         let mut wm = Self {
             conn,
@@ -859,7 +865,7 @@ impl Wm {
                 Event::KeyPress(ev) => self.on_key_press(ev)?,
                 Event::ButtonPress(ev) => self.on_button_press(ev)?,
                 Event::MotionNotify(ev) => self.on_motion_notify(ev)?,
-                Event::ButtonRelease(_) => self.drag = None,
+                Event::ButtonRelease(ev) => self.on_button_release(ev)?,
                 Event::RandrScreenChangeNotify(_) | Event::RandrNotify(_) => {
                     self.reload_monitors()?;
                 }
@@ -1169,16 +1175,17 @@ impl Wm {
             self.update_current_desktop()?;
         }
 
-        if !self.is_floating_on(ws_idx, win) {
-            self.focus(Some(win))?;
-            return Ok(());
-        }
-
+        let is_float = self.is_floating_on(ws_idx, win);
         let mode = if ev.detail == u8::from(ButtonIndex::M1) {
-            DragMode::Move
-        } else if ev.detail == u8::from(ButtonIndex::M3) {
+            if is_float {
+                DragMode::Move
+            } else {
+                DragMode::TileMove
+            }
+        } else if ev.detail == u8::from(ButtonIndex::M3) && is_float {
             DragMode::Resize
         } else {
+            self.focus(Some(win))?;
             return Ok(());
         };
 
@@ -1187,6 +1194,13 @@ impl Wm {
         }
 
         self.focus(Some(win))?;
+
+        if matches!(mode, DragMode::TileMove) {
+            let _ = self.conn.configure_window(
+                win,
+                &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+            );
+        }
 
         if let Ok(geom) = self.conn.get_geometry(win)?.reply() {
             self.drag = Some(DragState {
@@ -1212,7 +1226,7 @@ impl Wm {
         let dy = i32::from(ev.root_y) - drag.start_root_y;
 
         let aux = match drag.mode {
-            DragMode::Move => ConfigureWindowAux::new()
+            DragMode::Move | DragMode::TileMove => ConfigureWindowAux::new()
                 .x(drag.start_win_x + dx)
                 .y(drag.start_win_y + dy),
             DragMode::Resize => ConfigureWindowAux::new()
@@ -1221,6 +1235,142 @@ impl Wm {
         };
 
         let _ = self.conn.configure_window(drag.win, &aux);
+        Ok(())
+    }
+
+    fn monitor_at_point(&self, px: i32, py: i32) -> usize {
+        self.monitors
+            .iter()
+            .position(|m| {
+                px >= m.x
+                    && px < m.x + m.w as i32
+                    && py >= m.y
+                    && py < m.y + m.h as i32
+            })
+            .unwrap_or(self.focused_mon)
+    }
+
+    fn reassign_window_to_monitor(
+        &mut self,
+        win: Window,
+        dst_mon: usize,
+    ) -> Result<(), Box<dyn Error>> {
+        let Some(src_ws) = self.find_client_ws(win) else {
+            return Ok(());
+        };
+        let target_ws = self.monitors[dst_mon].current_ws;
+        if src_ws == target_ws {
+            return Ok(());
+        }
+
+        let src_mon = self.find_monitor_for_ws(src_ws);
+        if let Some(pos) = self.workspaces[src_ws]
+            .clients
+            .iter()
+            .position(|&w| w == win)
+        {
+            let cur = &mut self.workspaces[src_ws];
+            cur.clients.remove(pos);
+            let was_fs = cur.fullscreen == Some(win);
+            if was_fs {
+                cur.fullscreen = None;
+            }
+            if cur.focused == Some(win) {
+                cur.focused = if cur.clients.is_empty() {
+                    None
+                } else {
+                    Some(cur.clients[pos.min(cur.clients.len() - 1)])
+                };
+            }
+
+            let dst = &mut self.workspaces[target_ws];
+            dst.home_mon = Some(dst_mon);
+            dst.clients.push(win);
+            dst.focused = Some(win);
+            if was_fs {
+                dst.fullscreen = Some(win);
+            }
+        }
+
+        self.focused_mon = dst_mon;
+        self.set_window_desktop(win, target_ws);
+        self.update_current_desktop()?;
+        self.update_client_list()?;
+        if let Some(sm) = src_mon {
+            self.tile_monitor(sm)?;
+        }
+        self.tile_monitor(dst_mon)?;
+        self.focus(Some(win))?;
+        Ok(())
+    }
+
+    fn find_tiled_window_at(
+        &self,
+        mon_idx: usize,
+        px: i32,
+        py: i32,
+        exclude: Window,
+    ) -> Option<Window> {
+        let ws = &self.workspaces[self.monitors[mon_idx].current_ws];
+        let bw = self.config.border_width as i32;
+        for &w in &ws.clients {
+            if w == exclude || self.floating.contains(&w) {
+                continue;
+            }
+            if let Some(g) = self.conn.get_geometry(w).ok().and_then(|c| c.reply().ok()) {
+                let x = i32::from(g.x);
+                let y = i32::from(g.y);
+                let rw = i32::from(g.width) + 2 * bw;
+                let rh = i32::from(g.height) + 2 * bw;
+                if px >= x && px < x + rw && py >= y && py < y + rh {
+                    return Some(w);
+                }
+            }
+        }
+        None
+    }
+
+    fn on_button_release(&mut self, ev: ButtonReleaseEvent) -> Result<(), Box<dyn Error>> {
+        let Some(drag) = self.drag.take() else {
+            return Ok(());
+        };
+        let px = i32::from(ev.root_x);
+        let py = i32::from(ev.root_y);
+        let dst_mon = self.monitor_at_point(px, py);
+
+        match drag.mode {
+            DragMode::Move => {
+                self.reassign_window_to_monitor(drag.win, dst_mon)?;
+            }
+            DragMode::TileMove => {
+                let Some(src_ws) = self.find_client_ws(drag.win) else {
+                    return Ok(());
+                };
+                let target_ws = self.monitors[dst_mon].current_ws;
+                if src_ws != target_ws {
+                    self.reassign_window_to_monitor(drag.win, dst_mon)?;
+                } else {
+                    let moved = (px - drag.start_root_x).abs() > 10
+                        || (py - drag.start_root_y).abs() > 10;
+                    if moved {
+                        if let Some(other) = self.find_tiled_window_at(dst_mon, px, py, drag.win) {
+                            let clients = &mut self.workspaces[src_ws].clients;
+                            if let (Some(a), Some(b)) = (
+                                clients.iter().position(|&w| w == drag.win),
+                                clients.iter().position(|&w| w == other),
+                            ) {
+                                clients.swap(a, b);
+                                self.update_client_list()?;
+                            }
+                        }
+                    }
+                    self.tile_monitor(dst_mon)?;
+                    self.focus(Some(drag.win))?;
+                }
+                self.raise_docks();
+            }
+            DragMode::Resize => {}
+        }
         Ok(())
     }
 
@@ -1283,6 +1433,21 @@ impl Wm {
         Ok(())
     }
 
+    fn warp_pointer_to(&self, mon_idx: usize, win: Option<Window>) {
+        if let Some(w) = win {
+            if let Some(geom) = self.conn.get_geometry(w).ok().and_then(|c| c.reply().ok()) {
+                let cx = (i32::from(geom.x) + i32::from(geom.width) / 2) as i16;
+                let cy = (i32::from(geom.y) + i32::from(geom.height) / 2) as i16;
+                let _ = self.conn.warp_pointer(NONE, self.root, 0, 0, 0, 0, cx, cy);
+                return;
+            }
+        }
+        let mon = &self.monitors[mon_idx];
+        let cx = (mon.x + (mon.w / 2) as i32) as i16;
+        let cy = (mon.y + (mon.h / 2) as i32) as i16;
+        let _ = self.conn.warp_pointer(NONE, self.root, 0, 0, 0, 0, cx, cy);
+    }
+
     fn focus_monitor(&mut self, dir: isize) -> Result<(), Box<dyn Error>> {
         if self.monitors.len() < 2 {
             return Ok(());
@@ -1296,6 +1461,7 @@ impl Wm {
 
         self.update_current_desktop()?;
         self.focus(next_focus)?;
+        self.warp_pointer_to(self.focused_mon, next_focus);
         eprintln!(
             "[hexwm] Focused monitor [{}] (workspace {})",
             self.focused_mon,
@@ -1311,7 +1477,15 @@ impl Wm {
         let len = self.monitors.len() as isize;
         let dst_mon = (self.focused_mon as isize + dir).rem_euclid(len) as usize;
         let target_ws = self.monitors[dst_mon].current_ws;
-        self.move_focused_to_workspace(target_ws)
+        let moved = self.workspaces[self.current_ws()].focused;
+        self.move_focused_to_workspace(target_ws)?;
+        if let Some(win) = moved {
+            self.focused_mon = dst_mon;
+            self.update_current_desktop()?;
+            self.focus(Some(win))?;
+            self.warp_pointer_to(dst_mon, Some(win));
+        }
+        Ok(())
     }
 
     fn toggle_layout(&mut self) -> Result<(), Box<dyn Error>> {
@@ -1359,6 +1533,12 @@ impl Wm {
         }
 
         if self.floating.remove(&win) {
+            if let Some(geom) = self.conn.get_geometry(win).ok().and_then(|c| c.reply().ok()) {
+                let cx = i32::from(geom.x) + i32::from(geom.width) / 2;
+                let cy = i32::from(geom.y) + i32::from(geom.height) / 2;
+                let dst_mon = self.monitor_at_point(cx, cy);
+                self.reassign_window_to_monitor(win, dst_mon)?;
+            }
             self.tile_monitor(self.focused_mon)?;
             self.focus(Some(win))?;
         } else {
@@ -1396,18 +1576,31 @@ impl Wm {
                 .or_else(|| self.workspaces[target].clients.first().copied());
             self.update_current_desktop()?;
             self.focus(next_focus)?;
+            self.warp_pointer_to(mon_idx, next_focus);
             return Ok(());
         }
 
         self.drag = None;
-        let old_ws = self.current_ws();
+        let target_mon = if !self.workspaces[target].clients.is_empty() {
+            self.workspaces[target]
+                .home_mon
+                .filter(|&m| m < self.monitors.len())
+                .unwrap_or(self.focused_mon)
+        } else {
+            self.focused_mon
+        };
+        let mon_changed = target_mon != self.focused_mon;
+        self.focused_mon = target_mon;
+        self.workspaces[target].home_mon = Some(target_mon);
+
+        let old_ws = self.monitors[target_mon].current_ws;
 
         for &win in &self.workspaces[old_ws].clients {
             *self.ignore_unmap.entry(win).or_insert(0) += 1;
             let _ = self.conn.unmap_window(win);
         }
 
-        self.monitors[self.focused_mon].current_ws = target;
+        self.monitors[target_mon].current_ws = target;
 
         for &win in &self.workspaces[target].clients {
             let _ = self.conn.map_window(win);
@@ -1419,8 +1612,11 @@ impl Wm {
 
         self.update_current_desktop()?;
         self.update_workarea()?;
-        self.tile_monitor(self.focused_mon)?;
+        self.tile_monitor(target_mon)?;
         self.focus(next_focus)?;
+        if mon_changed {
+            self.warp_pointer_to(target_mon, next_focus);
+        }
         Ok(())
     }
 
@@ -1465,6 +1661,9 @@ impl Wm {
         }
 
         let dst = &mut self.workspaces[target];
+        if dst.home_mon.is_none() {
+            dst.home_mon = dst_mon.or(Some(self.focused_mon));
+        }
         dst.clients.push(win);
         dst.focused = Some(win);
         if was_fs {
