@@ -101,9 +101,9 @@ impl Config {
             .map(|h| PathBuf::from(h).join(".config/hexwm/config.toml"))
     }
 
-    pub fn load() -> Self {
+    pub fn try_load() -> Result<Self, String> {
         let Some(path) = Self::config_path() else {
-            return Self::default();
+            return Ok(Self::default());
         };
 
         if !path.exists() {
@@ -113,23 +113,21 @@ impl Config {
             if fs::write(&path, DEFAULT_CONFIG_TOML).is_ok() {
                 eprintln!("[hexwm] Created default config: {}", path.display());
             }
-            return Self::default();
+            return Ok(Self::default());
         }
 
-        match fs::read_to_string(&path) {
-            Ok(content) => match toml::from_str::<Config>(&content) {
-                Ok(cfg) => cfg,
-                Err(err) => {
-                    eprintln!(
-                        "[hexwm] Failed to parse {} ({}), falling back to defaults",
-                        path.display(),
-                        err
-                    );
-                    Self::default()
-                }
-            },
+        let content = fs::read_to_string(&path)
+            .map_err(|err| format!("failed to read {}: {}", path.display(), err))?;
+
+        toml::from_str::<Config>(&content)
+            .map_err(|err| format!("failed to parse {}: {}", path.display(), err))
+    }
+
+    pub fn load() -> Self {
+        match Self::try_load() {
+            Ok(cfg) => cfg,
             Err(err) => {
-                eprintln!("[hexwm] Failed to read {}: {}", path.display(), err);
+                eprintln!("[hexwm] {}, falling back to defaults", err);
                 Self::default()
             }
         }

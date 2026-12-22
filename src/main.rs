@@ -148,6 +148,7 @@ struct Atoms {
     net_desktop_names: Atom,
     net_wm_desktop: Atom,
     hexwm_ipc_wake: Atom,
+    hexwm_restart_state: Atom,
 }
 
 impl Atoms {
@@ -178,6 +179,7 @@ impl Atoms {
             net_desktop_names: intern(b"_NET_DESKTOP_NAMES")?,
             net_wm_desktop: intern(b"_NET_WM_DESKTOP")?,
             hexwm_ipc_wake: intern(b"_HEXWM_IPC_WAKE")?,
+            hexwm_restart_state: intern(b"_HEXWM_RESTART_STATE")?,
         })
     }
 }
@@ -245,10 +247,11 @@ struct Wm {
     ipc_path: PathBuf,
     last_bar_tag: String,
     running: bool,
+    restart_requested: bool,
 }
 
 impl Wm {
-    fn new() -> Result<Self, Box<dyn Error>> {
+    fn new(is_restart: bool) -> Result<Self, Box<dyn Error>> {
         let config = Config::load();
 
         let (conn, screen_num) = RustConnection::connect(None)?;
@@ -367,11 +370,13 @@ impl Wm {
             ipc_path,
             last_bar_tag: String::new(),
             running: true,
+            restart_requested: false,
         };
 
         wm.setup_ewmh()?;
         wm.recompute_struts()?;
         wm.grab_inputs()?;
+        wm.restore_or_adopt_windows()?;
         wm.conn.flush()?;
 
         match start_ipc_server(
@@ -388,8 +393,10 @@ impl Wm {
             }
         }
 
-        for cmd in &wm.config.autostart {
-            spawn_shell(cmd);
+        if !is_restart {
+            for cmd in &wm.config.autostart {
+                spawn_shell(cmd);
+            }
         }
 
         eprintln!(
@@ -536,11 +543,16 @@ impl Wm {
                 Ok(()) => "ok".into(),
                 Err(e) => format!("err: {}", e),
             },
+            ["restart"] => {
+                self.restart_requested = true;
+                self.running = false;
+                "ok".into()
+            }
             ["quit"] => {
                 self.running = false;
                 "ok".into()
             }
-            ["help"] => "commands: reload | layout [tiling|monocle|floating|next] | layout-tag | status | workspace <1-9> | focus <next|prev> | scratchpad | close | quit".into(),
+            ["help"] => "commands: reload | restart | layout [tiling|monocle|floating|next] | layout-tag | status | workspace <1-9> | focus <next|prev> | scratchpad | close | quit".into(),
             _ => format!("err: unknown command '{}'", cmd),
         }
     }
@@ -1013,7 +1025,15 @@ impl Wm {
     }
 
     fn reload_config(&mut self) -> Result<(), Box<dyn Error>> {
-        self.config = Config::load();
+        let new_config = match Config::try_load() {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                eprintln!("[hexwm] Config reload failed (keeping active config): {}", err);
+                notify_error("hexwm config error", &err);
+                return Err(err.into());
+            }
+        };
+        self.config = new_config;
         self.custom_binds = resolve_custom_binds(&self.conn, &self.config);
 
         self.conn.ungrab_key(0, self.root, ModMask::ANY)?;
@@ -1036,7 +1056,259 @@ impl Wm {
         Ok(())
     }
 
-    fn run(&mut self) -> Result<(), Box<dyn Error>> {
+    fn save_restart_state(&self) -> Result<(), Box<dyn Error>> {
+        let mut lines = Vec::new();
+        lines.push(format!("focused_mon {}", self.focused_mon));
+        for (i, mon) in self.monitors.iter().enumerate() {
+            lines.push(format!("mon {} {}", i, mon.current_ws));
+        }
+        for (i, ws) in self.workspaces.iter().enumerate() {
+            let clients = ws
+                .clients
+                .iter()
+                .map(|w| w.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            let home = ws
+                .home_mon
+                .map(|m| m.to_string())
+                .unwrap_or_else(|| "-".into());
+            let focused = ws
+                .focused
+                .map(|w| w.to_string())
+                .unwrap_or_else(|| "-".into());
+            let fs = ws
+                .fullscreen
+                .map(|w| w.to_string())
+                .unwrap_or_else(|| "-".into());
+            lines.push(format!(
+                "ws {} {} {} {} {} {} {}",
+                i,
+                ws.layout.as_str(),
+                ws.master_ratio,
+                home,
+                focused,
+                fs,
+                if clients.is_empty() { "-" } else { &clients }
+            ));
+        }
+        let floating = self
+            .floating
+            .iter()
+            .map(|w| w.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        lines.push(format!(
+            "floating {}",
+            if floating.is_empty() { "-" } else { &floating }
+        ));
+        let sp_clients = self
+            .scratchpad
+            .iter()
+            .map(|w| w.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sp_focus = self
+            .scratchpad_focused
+            .map(|w| w.to_string())
+            .unwrap_or_else(|| "-".into());
+        lines.push(format!(
+            "scratchpad {} {} {}",
+            if self.scratchpad_visible { 1 } else { 0 },
+            sp_focus,
+            if sp_clients.is_empty() { "-" } else { &sp_clients }
+        ));
+
+        let payload = lines.join("\n");
+        self.conn.change_property8(
+            PropMode::REPLACE,
+            self.root,
+            self.atoms.hexwm_restart_state,
+            self.atoms.utf8_string,
+            payload.as_bytes(),
+        )?;
+        Ok(())
+    }
+
+    fn restore_or_adopt_windows(&mut self) -> Result<(), Box<dyn Error>> {
+        let tree = self.conn.query_tree(self.root)?.reply()?;
+        let alive: HashSet<Window> = tree.children.iter().copied().collect();
+        let mut adopted: HashSet<Window> = HashSet::new();
+
+        let state_text = self
+            .conn
+            .get_property(
+                true,
+                self.root,
+                self.atoms.hexwm_restart_state,
+                self.atoms.utf8_string,
+                0,
+                65536,
+            )?
+            .reply()
+            .ok()
+            .filter(|r| !r.value.is_empty())
+            .map(|r| String::from_utf8_lossy(&r.value).into_owned());
+
+        if let Some(text) = state_text {
+            for ws in &mut self.workspaces {
+                ws.home_mon = None;
+            }
+            for line in text.lines() {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                match parts.as_slice() {
+                    ["focused_mon", n] => {
+                        if let Ok(idx) = n.parse::<usize>() {
+                            if idx < self.monitors.len() {
+                                self.focused_mon = idx;
+                            }
+                        }
+                    }
+                    ["mon", idx_s, ws_s] => {
+                        if let (Ok(idx), Ok(ws_idx)) = (idx_s.parse::<usize>(), ws_s.parse::<usize>()) {
+                            if idx < self.monitors.len() && ws_idx < NUM_WORKSPACES {
+                                self.monitors[idx].current_ws = ws_idx;
+                            }
+                        }
+                    }
+                    ["ws", idx_s, layout_s, ratio_s, home_s, foc_s, fs_s, clients_s] => {
+                        if let Ok(ws_idx) = idx_s.parse::<usize>() {
+                            if ws_idx < NUM_WORKSPACES {
+                                let ws = &mut self.workspaces[ws_idx];
+                                ws.layout = match *layout_s {
+                                    "monocle" => Layout::Monocle,
+                                    "floating" => Layout::Floating,
+                                    _ => Layout::Tiling,
+                                };
+                                if let Ok(r) = ratio_s.parse::<f32>() {
+                                    ws.master_ratio = r.clamp(0.2, 0.8);
+                                }
+                                if *home_s != "-" {
+                                    if let Ok(hm) = home_s.parse::<usize>() {
+                                        if hm < self.monitors.len() {
+                                            ws.home_mon = Some(hm);
+                                        }
+                                    }
+                                }
+                                let mut restored = Vec::new();
+                                if *clients_s != "-" {
+                                    for w_s in clients_s.split(',') {
+                                        if let Ok(win) = w_s.parse::<Window>() {
+                                            if alive.contains(&win) && adopted.insert(win) {
+                                                restored.push(win);
+                                            }
+                                        }
+                                    }
+                                }
+                                ws.clients = restored;
+                                if *foc_s != "-" {
+                                    if let Ok(w) = foc_s.parse::<Window>() {
+                                        if ws.clients.contains(&w) {
+                                            ws.focused = Some(w);
+                                        }
+                                    }
+                                }
+                                if *fs_s != "-" {
+                                    if let Ok(w) = fs_s.parse::<Window>() {
+                                        if ws.clients.contains(&w) {
+                                            ws.fullscreen = Some(w);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ["floating", wins_s] if *wins_s != "-" => {
+                        for w_s in wins_s.split(',') {
+                            if let Ok(win) = w_s.parse::<Window>() {
+                                if adopted.contains(&win) {
+                                    self.floating.insert(win);
+                                }
+                            }
+                        }
+                    }
+                    ["scratchpad", vis_s, foc_s, wins_s] => {
+                        self.scratchpad_visible = *vis_s == "1";
+                        if *wins_s != "-" {
+                            for w_s in wins_s.split(',') {
+                                if let Ok(win) = w_s.parse::<Window>() {
+                                    if alive.contains(&win) && adopted.insert(win) {
+                                        self.scratchpad.push(win);
+                                    }
+                                }
+                            }
+                        }
+                        if *foc_s != "-" {
+                            if let Ok(w) = foc_s.parse::<Window>() {
+                                if self.scratchpad.contains(&w) {
+                                    self.scratchpad_focused = Some(w);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            let enter_attrs = ChangeWindowAttributesAux::new().event_mask(EventMask::ENTER_WINDOW);
+            for ws_idx in 0..NUM_WORKSPACES {
+                let wins = self.workspaces[ws_idx].clients.clone();
+                for win in wins {
+                    let _ = self.conn.change_window_attributes(win, &enter_attrs);
+                    self.set_window_desktop(win, ws_idx);
+                }
+            }
+            for &win in &self.scratchpad {
+                let _ = self.conn.change_window_attributes(win, &enter_attrs);
+            }
+            eprintln!("[hexwm] Restored {} window(s) after restart", adopted.len());
+        }
+
+        let enter_attrs = ChangeWindowAttributesAux::new().event_mask(EventMask::ENTER_WINDOW);
+        for &win in &tree.children {
+            if win == self.wm_check_win || adopted.contains(&win) {
+                continue;
+            }
+            let Ok(attrs) = self.conn.get_window_attributes(win)?.reply() else {
+                continue;
+            };
+            if attrs.override_redirect
+                || attrs.map_state != x11rb::protocol::xproto::MapState::VIEWABLE
+            {
+                continue;
+            }
+            if self.is_dock(win) {
+                self.register_dock(win)?;
+            } else {
+                let cur_ws = self.current_ws();
+                self.workspaces[cur_ws].clients.push(win);
+                self.set_window_desktop(win, cur_ws);
+                let _ = self.conn.change_window_attributes(win, &enter_attrs);
+                if self.should_auto_float(win) {
+                    self.floating.insert(win);
+                }
+                adopted.insert(win);
+            }
+        }
+
+        if !adopted.is_empty() || !self.docks.is_empty() {
+            self.recompute_struts()?;
+            self.update_client_list()?;
+            self.update_current_desktop()?;
+            self.tile_all()?;
+            self.raise_docks();
+            let cur_ws = self.current_ws();
+            let cur_focus = self
+                .scratchpad_focused
+                .or(self.workspaces[cur_ws].focused)
+                .or_else(|| self.workspaces[cur_ws].clients.first().copied());
+            self.focus(cur_focus)?;
+        }
+
+        Ok(())
+    }
+
+    fn run(&mut self) -> Result<bool, Box<dyn Error>> {
         while self.running {
             let event = self.conn.wait_for_event()?;
             match event {
@@ -1078,10 +1350,15 @@ impl Wm {
             self.conn.flush()?;
         }
 
+        if self.restart_requested {
+            if let Err(err) = self.save_restart_state() {
+                eprintln!("[hexwm] Failed to save restart state: {}", err);
+            }
+        }
         let _ = std::fs::remove_file(&self.ipc_path);
         let _ = self.conn.destroy_window(self.wm_check_win);
         self.conn.flush()?;
-        Ok(())
+        Ok(self.restart_requested)
     }
 
     fn find_client_ws(&self, win: Window) -> Option<usize> {
@@ -1776,7 +2053,9 @@ impl Wm {
             if ev.detail == self.keys.e {
                 self.running = false;
             } else if ev.detail == self.keys.r {
-                self.reload_config()?;
+                if let Err(err) = self.reload_config() {
+                    eprintln!("[hexwm] Reload failed: {}", err);
+                }
             } else if ev.detail == self.keys.minus {
                 self.move_to_scratchpad()?;
             } else if ev.detail == self.keys.comma {
@@ -2853,7 +3132,37 @@ fn spawn_shell(cmd: &str) {
     }
 }
 
+fn notify_error(summary: &str, body: &str) {
+    if let Ok(mut child) = std::process::Command::new("notify-send")
+        .args(["-u", "critical", summary, body])
+        .spawn()
+    {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
-    let mut wm = Wm::new()?;
-    wm.run()
+    let is_restart = std::env::args().any(|arg| arg == "--restart");
+    let should_restart = {
+        let mut wm = Wm::new(is_restart)?;
+        wm.run()?
+    };
+
+    if should_restart {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        use std::os::unix::process::CommandExt;
+        let mut exe = std::env::current_exe()?;
+        if let Some(s) = exe.to_str() {
+            if let Some(stripped) = s.strip_suffix(" (deleted)") {
+                exe = PathBuf::from(stripped);
+            }
+        }
+        eprintln!("[hexwm] Restarting in-place: {}", exe.display());
+        let err = std::process::Command::new(&exe).arg("--restart").exec();
+        return Err(format!("Failed to exec {}: {}", exe.display(), err).into());
+    }
+
+    Ok(())
 }
