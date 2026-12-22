@@ -2,19 +2,21 @@
 
 Minimalist, lightweight X11 tiling window manager written in Rust using `x11rb`.
 
-> **Status:** Early development (`v0.2.0`). Usable as a daily driver, but rough edges and bugs are still expected.
+> **Status:** Active development (`v0.3.0`). Daily-driver ready with live config reloading and in-place restarts.
 
 ## Features
 
 - **Multi-monitor (RandR)** with automatic screen change detection and per-workspace monitor pinning
 - **Three layouts per workspace:** Master/Stack Tiling, Monocle, and Floating
+- **Smart Borders, Smart Gaps & Urgency Borders** — hides borders (`0px`) on singular tiled/Monocle windows, optionally removes gaps, and highlights windows requesting attention (`WM_HINTS` & `_NET_WM_STATE_DEMANDS_ATTENTION`)
 - **Tiled drag & drop** (`Mod + LMB`) — swap windows on the same workspace or drag them straight to another monitor
-- **TOML config** (`~/.config/hexwm/config.toml`) with live reload (`Mod + Shift + R`)
+- **Safe TOML config reload** (`~/.config/hexwm/config.toml`, `Mod + Shift + R`) — keeps your active config intact on syntax errors and notifies via `notify-send`
+- **In-place restart** (`hexwmctl restart`) — restart or upgrade `hexwm` live without closing any windows, preserving workspaces, layouts, floating states, docks, and scratchpads
 - **Custom keybinds** (`[[binds]]`) including `XF86*` media/brightness keys, `Print`, and raw hex keysyms
 - **Window rules** (`[[rules]]`) matching `WM_CLASS` and title (`floating`, `workspace`, `fullscreen`)
-- **Built-in scratchpad** (lightweight show/hide overlay with no extra daemons)
-- **Unix socket IPC** via `hexwmctl` for scripts and status bars
-- **EWMH & dock support** (`_NET_WM_STRUT_PARTIAL`, workspaces, active window, fullscreen) — works with Polybar
+- **Built-in & named scratchpads** (`[[scratchpads]]`) with auto-spawning, custom dimensions, and dedicated keybinds
+- **Unix socket IPC (`hexwmctl`)** with JSON window/status queries, focus-by-ID, and live NDJSON event streaming (`subscribe`)
+- **EWMH & dock support** (`_NET_WM_STRUT_PARTIAL`, workspaces, active window, fullscreen, urgency) — works seamlessly with Polybar
 
 ## Installation
 
@@ -22,7 +24,7 @@ Minimalist, lightweight X11 tiling window manager written in Rust using `x11rb`.
 
 - Rust toolchain (`rust` / `cargo`)
 - Xorg server and `libxcb` / RandR environment
-- Optional: `rofi` (default launcher), `st` or `kitty` (terminal), `polybar`, `picom`, `feh`, `matugen`
+- Optional: `rofi` (default launcher), `st` or `kitty` (terminal), `polybar`, `picom`, `feh`, `matugen`, `libnotify` (`notify-send`)
 
 ### Build & install
 
@@ -66,11 +68,11 @@ Default `mod_key` is `super` (`Mod4`).
 | `Mod + Shift + 1..9` | Move focused window to workspace 1–9 |
 | `Mod + ,` / `Mod + .` | Focus previous / next monitor |
 | `Mod + Shift + ,` / `Mod + Shift + .` | Move focused window to previous / next monitor |
-| `Mod + -` | Toggle scratchpad |
+| `Mod + -` | Toggle general scratchpad |
 | `Mod + Shift + -` | Send focused window to scratchpad (or restore it) |
 | `Mod + LMB` (drag) | Move floating/scratchpad window, swap tiled windows, or drag across monitors |
 | `Mod + RMB` (drag) | Resize floating/scratchpad window |
-| `Mod + Shift + R` | Reload `config.toml` |
+| `Mod + Shift + R` | Reload `config.toml` safely |
 | `Mod + Shift + E` | Exit `hexwm` |
 
 ## Configuration
@@ -80,17 +82,20 @@ On first launch, `hexwm` generates `$XDG_CONFIG_HOME/hexwm/config.toml` (or `~/.
 ```toml
 mod_key = "super"
 
-terminal = "kitty"
+terminal = "st"
 launcher = "rofi -show drun"
 
 gap = 8
 border_width = 2
+smart_borders = true
+smart_gaps = false
 master_ratio = 0.55
 master_step = 0.05
 
 border_active = "#7aa2f7"
 border_float_active = "#e0af68"
 border_inactive = "#414868"
+border_urgent = "#f7768e"
 
 autostart = [
     "~/.config/hexwm/autostart.sh",
@@ -132,6 +137,24 @@ floating = true
 # [[rules]]
 # class = "discord"
 # workspace = 3
+
+[[scratchpads]]
+name = "term"
+cmd = "st -c scratchpad-term"
+class = "scratchpad-term"
+mods = ["mod"]
+key = "grave"
+width = 0.70
+height = 0.65
+
+[[scratchpads]]
+name = "btop"
+cmd = "st -c scratchpad-btop -e btop"
+class = "scratchpad-btop"
+mods = ["mod", "shift"]
+key = "grave"
+width = 0.80
+height = 0.75
 ```
 
 ## IPC (`hexwmctl`)
@@ -139,18 +162,23 @@ floating = true
 `hexwm` listens on `$XDG_RUNTIME_DIR/hexwm.sock` (fallback: `/tmp/hexwm.sock`).
 
 ```bash
-hexwmctl status
+hexwmctl status [--json]
+hexwmctl clients [--json]
+hexwmctl subscribe
 hexwmctl reload
+hexwmctl restart
 hexwmctl layout [tiling|monocle|floating|next]
 hexwmctl layout-tag
 hexwmctl workspace <1-9>
-hexwmctl focus <next|prev>
-hexwmctl scratchpad
+hexwmctl focus <next|prev|win_id>
+hexwmctl scratchpad [name]
 hexwmctl close
 hexwmctl quit
 ```
 
 ### Polybar module
+
+Using `custom/ipc` (minimal layout tag):
 
 ```ini
 [module/hexwm]
@@ -161,12 +189,28 @@ click-left = hexwmctl layout next
 format-foreground = ${colors.accent}
 ```
 
+Or stream live state updates (layout, scratchpad count, urgent workspaces) with `hexwmctl subscribe` via a `tail = true` script:
+
+```ini
+[module/hexwm]
+type = custom/script
+exec = ~/.local/bin/hexwm-polybar-status
+tail = true
+click-left = hexwmctl layout next
+click-right = ~/.local/bin/hexwm-rofi-windows
+```
+
 ## Notes
 
-- Find `class` and `title` values for `[[rules]]` with:
+- Find `class` and `title` values for `[[rules]]` and `[[scratchpads]]` with:
 
 ```bash
 xprop | grep -E "WM_CLASS|_NET_WM_NAME"
 ```
 
-- Reloading with `Mod + Shift + R` applies `config.toml` changes, custom binds, and window rules immediately. After rebuilding the binary, log out (`Mod + Shift + E`) and back in.
+- Reloading with `Mod + Shift + R` (or `hexwmctl reload`) applies `config.toml` changes, custom binds, rules, and scratchpads immediately without breaking your session if a typo is present.
+- After rebuilding and installing a new binary, apply it live without logging out using:
+
+```bash
+hexwmctl restart
+```
