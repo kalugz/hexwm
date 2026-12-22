@@ -23,7 +23,33 @@ autostart = [
     # "picom -b",
     # "feh --bg-fill ~/Pictures/wallpaper.jpg",
 ]
+
+# [[binds]]
+# mods = []
+# key = "XF86AudioRaiseVolume"
+# exec = "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%+"
+
+# [[rules]]
+# class = "pavucontrol"
+# floating = true
 "##;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct KeyBind {
+    #[serde(default)]
+    pub mods: Vec<String>,
+    pub key: String,
+    pub exec: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct WindowRule {
+    pub class: Option<String>,
+    pub title: Option<String>,
+    pub floating: Option<bool>,
+    pub workspace: Option<usize>,
+    pub fullscreen: Option<bool>,
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(default)]
@@ -39,6 +65,8 @@ pub struct Config {
     pub border_float_active: String,
     pub border_inactive: String,
     pub autostart: Vec<String>,
+    pub binds: Vec<KeyBind>,
+    pub rules: Vec<WindowRule>,
 }
 
 impl Default for Config {
@@ -55,6 +83,8 @@ impl Default for Config {
             border_float_active: "#e0af68".into(),
             border_inactive: "#414868".into(),
             autostart: Vec::new(),
+            binds: Vec::new(),
+            rules: Vec::new(),
         }
     }
 }
@@ -110,6 +140,22 @@ impl Config {
             "super" | "mod4" | "win" => ModMask::M4,
             _ => ModMask::M1,
         }
+    }
+
+    pub fn parse_mods(&self, mods: &[String]) -> ModMask {
+        let mut mask = ModMask::from(0u16);
+        for m in mods {
+            let bit = match m.trim().to_lowercase().as_str() {
+                "mod" => self.mod_mask(),
+                "super" | "mod4" | "win" => ModMask::M4,
+                "alt" | "mod1" => ModMask::M1,
+                "shift" => ModMask::SHIFT,
+                "ctrl" | "control" => ModMask::CONTROL,
+                _ => ModMask::from(0u16),
+            };
+            mask = mask | bit;
+        }
+        mask
     }
 
     pub fn active_color(&self) -> u32 {

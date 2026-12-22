@@ -3,7 +3,12 @@ mod config;
 use config::Config;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixListener;
+use std::path::PathBuf;
 use std::process::Command;
+use std::sync::mpsc::{self, Receiver};
+use std::time::Duration;
 use x11rb::connection::Connection;
 use x11rb::protocol::randr;
 use x11rb::protocol::xproto::*;
@@ -17,6 +22,7 @@ const NUM_WORKSPACES: usize = 9;
 const XK_RETURN: Keysym = 0xff0d;
 const XK_SPACE: Keysym = 0x0020;
 const XK_COMMA: Keysym = 0x002c;
+const XK_MINUS: Keysym = 0x002d;
 const XK_PERIOD: Keysym = 0x002e;
 const XK_D: Keysym = 0x0064;
 const XK_E: Keysym = 0x0065;
@@ -34,7 +40,18 @@ const XK_1: Keysym = 0x0031;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Layout {
     Tiling,
+    Monocle,
     Floating,
+}
+
+impl Layout {
+    fn as_str(self) -> &'static str {
+        match self {
+            Layout::Tiling => "tiling",
+            Layout::Monocle => "monocle",
+            Layout::Floating => "floating",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -80,6 +97,7 @@ struct Keys {
     enter: Keycode,
     space: Keycode,
     comma: Keycode,
+    minus: Keycode,
     period: Keycode,
     d: Keycode,
     e: Keycode,
@@ -93,6 +111,19 @@ struct Keys {
     r: Keycode,
     t: Keycode,
     ws: [Keycode; NUM_WORKSPACES],
+}
+
+struct CustomBind {
+    mods: ModMask,
+    keycode: Keycode,
+    exec: String,
+}
+
+#[derive(Default)]
+struct MatchedRule {
+    floating: Option<bool>,
+    workspace: Option<usize>,
+    fullscreen: Option<bool>,
 }
 
 struct Atoms {
@@ -116,6 +147,7 @@ struct Atoms {
     net_current_desktop: Atom,
     net_desktop_names: Atom,
     net_wm_desktop: Atom,
+    hexwm_ipc_wake: Atom,
 }
 
 impl Atoms {
@@ -145,6 +177,7 @@ impl Atoms {
             net_current_desktop: intern(b"_NET_CURRENT_DESKTOP")?,
             net_desktop_names: intern(b"_NET_DESKTOP_NAMES")?,
             net_wm_desktop: intern(b"_NET_WM_DESKTOP")?,
+            hexwm_ipc_wake: intern(b"_HEXWM_IPC_WAKE")?,
         })
     }
 }
@@ -200,10 +233,17 @@ struct Wm {
     workspaces: Vec<Workspace>,
     docks: HashMap<Window, Strut>,
     floating: HashSet<Window>,
+    scratchpad: Vec<Window>,
+    scratchpad_visible: bool,
+    scratchpad_focused: Option<Window>,
     drag: Option<DragState>,
     ignore_unmap: HashMap<Window, usize>,
     keys: Keys,
+    custom_binds: Vec<CustomBind>,
     atoms: Atoms,
+    ipc_rx: Option<Receiver<(String, mpsc::Sender<String>)>>,
+    ipc_path: PathBuf,
+    last_bar_tag: String,
     running: bool,
 }
 
@@ -258,6 +298,7 @@ impl Wm {
             enter: keysym_to_keycode(&conn, XK_RETURN).ok_or("Missing Return key")?,
             space: keysym_to_keycode(&conn, XK_SPACE).ok_or("Missing Space key")?,
             comma: keysym_to_keycode(&conn, XK_COMMA).ok_or("Missing Comma key")?,
+            minus: keysym_to_keycode(&conn, XK_MINUS).ok_or("Missing Minus key")?,
             period: keysym_to_keycode(&conn, XK_PERIOD).ok_or("Missing Period key")?,
             d: keysym_to_keycode(&conn, XK_D).ok_or("Missing D key")?,
             e: keysym_to_keycode(&conn, XK_E).ok_or("Missing E key")?,
@@ -272,6 +313,8 @@ impl Wm {
             t: keysym_to_keycode(&conn, XK_T).ok_or("Missing T key")?,
             ws: ws_keys,
         };
+
+        let custom_binds = resolve_custom_binds(&conn, &config);
 
         let rects = detect_monitors(&conn, root, screen_w, screen_h);
         let monitors: Vec<Monitor> = rects
@@ -298,6 +341,8 @@ impl Wm {
             workspaces[mon.current_ws].home_mon = Some(i);
         }
 
+        let ipc_path = ipc_socket_path();
+
         let mut wm = Self {
             conn,
             root,
@@ -310,10 +355,17 @@ impl Wm {
             workspaces,
             docks: HashMap::new(),
             floating: HashSet::new(),
+            scratchpad: Vec::new(),
+            scratchpad_visible: false,
+            scratchpad_focused: None,
             drag: None,
             ignore_unmap: HashMap::new(),
             keys,
+            custom_binds,
             atoms,
+            ipc_rx: None,
+            ipc_path,
+            last_bar_tag: String::new(),
             running: true,
         };
 
@@ -322,15 +374,31 @@ impl Wm {
         wm.grab_inputs()?;
         wm.conn.flush()?;
 
+        match start_ipc_server(
+            wm.ipc_path.clone(),
+            wm.wm_check_win,
+            wm.atoms.hexwm_ipc_wake,
+        ) {
+            Ok(rx) => {
+                wm.ipc_rx = Some(rx);
+                eprintln!("[hexwm] IPC socket listening at {}", wm.ipc_path.display());
+            }
+            Err(err) => {
+                eprintln!("[hexwm] Failed to start IPC server: {}", err);
+            }
+        }
+
         for cmd in &wm.config.autostart {
             spawn_shell(cmd);
         }
 
         eprintln!(
-            "[hexwm] Started | monitors: {} | mod: {} | terminal: {}",
+            "[hexwm] Started | monitors: {} | mod: {} | terminal: {} | binds: {} | rules: {}",
             wm.monitors.len(),
             wm.config.mod_key,
-            wm.config.terminal
+            wm.config.terminal,
+            wm.custom_binds.len(),
+            wm.config.rules.len()
         );
         for (i, mon) in wm.monitors.iter().enumerate() {
             eprintln!(
@@ -356,6 +424,125 @@ impl Wm {
 
     fn is_floating_on(&self, ws_idx: usize, win: Window) -> bool {
         self.workspaces[ws_idx].layout == Layout::Floating || self.floating.contains(&win)
+    }
+
+    fn layout_tag(&self) -> String {
+        let ws = &self.workspaces[self.current_ws()];
+        match ws.layout {
+            Layout::Tiling => "[T]".into(),
+            Layout::Floating => "[F]".into(),
+            Layout::Monocle => {
+                let tiled: Vec<Window> = ws
+                    .clients
+                    .iter()
+                    .copied()
+                    .filter(|w| !self.floating.contains(w))
+                    .collect();
+                if tiled.len() <= 1 {
+                    "[M]".into()
+                } else {
+                    let idx = ws
+                        .focused
+                        .and_then(|f| tiled.iter().position(|&w| w == f))
+                        .map(|i| i + 1)
+                        .unwrap_or(1);
+                    format!("[M {}/{}]", idx, tiled.len())
+                }
+            }
+        }
+    }
+
+    fn notify_bar(&mut self) {
+        let tag = self.layout_tag();
+        if tag != self.last_bar_tag {
+            self.last_bar_tag = tag;
+            spawn_shell("polybar-msg action \"#hexwm.hook.0\" >/dev/null 2>&1");
+        }
+    }
+
+    fn process_ipc(&mut self) -> Result<(), Box<dyn Error>> {
+        let mut pending = Vec::new();
+        if let Some(ref rx) = self.ipc_rx {
+            while let Ok(item) = rx.try_recv() {
+                pending.push(item);
+            }
+        }
+        for (cmd, resp_tx) in pending {
+            let reply = self.handle_ipc(&cmd);
+            let _ = resp_tx.send(reply);
+        }
+        Ok(())
+    }
+
+    fn handle_ipc(&mut self, cmd: &str) -> String {
+        let parts: Vec<&str> = cmd.split_whitespace().collect();
+        match parts.as_slice() {
+            ["reload"] => match self.reload_config() {
+                Ok(()) => "ok".into(),
+                Err(e) => format!("err: {}", e),
+            },
+            ["layout"] => self.workspaces[self.current_ws()].layout.as_str().into(),
+            ["layout", arg] => {
+                let res = match arg.to_lowercase().as_str() {
+                    "tiling" | "tile" => self.set_layout(Layout::Tiling),
+                    "monocle" => self.set_layout(Layout::Monocle),
+                    "floating" | "float" => self.set_layout(Layout::Floating),
+                    "next" | "toggle" => self.toggle_layout(),
+                    _ => return format!("err: unknown layout '{}'", arg),
+                };
+                match res {
+                    Ok(()) => self.workspaces[self.current_ws()].layout.as_str().into(),
+                    Err(e) => format!("err: {}", e),
+                }
+            }
+            ["layout-tag"] => self.layout_tag(),
+            ["status"] => {
+                let ws_idx = self.current_ws();
+                let ws = &self.workspaces[ws_idx];
+                format!(
+                    "monitor={} workspace={} layout={} clients={} scratchpad={}",
+                    self.focused_mon,
+                    ws_idx + 1,
+                    ws.layout.as_str(),
+                    ws.clients.len(),
+                    self.scratchpad.len()
+                )
+            }
+            ["workspace", n] => match n.parse::<usize>() {
+                Ok(idx) if (1..=NUM_WORKSPACES).contains(&idx) => {
+                    match self.switch_workspace(idx - 1) {
+                        Ok(()) => "ok".into(),
+                        Err(e) => format!("err: {}", e),
+                    }
+                }
+                _ => format!("err: invalid workspace '{}'", n),
+            },
+            ["focus", dir] => {
+                let step = match dir.to_lowercase().as_str() {
+                    "next" | "down" => 1,
+                    "prev" | "up" => -1,
+                    _ => return format!("err: unknown focus direction '{}'", dir),
+                };
+                match self.cycle_focus(step) {
+                    Ok(()) => "ok".into(),
+                    Err(e) => format!("err: {}", e),
+                }
+            }
+            ["scratchpad"] => match self.toggle_scratchpad() {
+                Ok(()) => "ok".into(),
+                Err(e) => format!("err: {}", e),
+            },
+            ["close"] => match self.close_focused() {
+                Ok(()) => "ok".into(),
+                Err(e) => format!("err: {}", e),
+            },
+            ["quit"] => {
+                self.running = false;
+                "ok".into()
+            }
+            ["help"] => "commands: reload | layout [tiling|monocle|floating|next] | layout-tag | status | workspace <1-9> | focus <next|prev> | scratchpad | close | quit".into(),
+            _ => format!("err: unknown command '{}'", cmd),
+        }
     }
 
     fn setup_ewmh(&self) -> Result<(), Box<dyn Error>> {
@@ -472,6 +659,7 @@ impl Wm {
             .workspaces
             .iter()
             .flat_map(|ws| ws.clients.iter().copied())
+            .chain(self.scratchpad.iter().copied())
             .collect();
 
         self.conn.change_property32(
@@ -666,6 +854,7 @@ impl Wm {
             (mod_mask, self.keys.enter),
             (mod_mask, self.keys.space),
             (mod_mask, self.keys.comma),
+            (mod_mask, self.keys.minus),
             (mod_mask, self.keys.period),
             (mod_mask, self.keys.d),
             (mod_mask, self.keys.q),
@@ -677,6 +866,7 @@ impl Wm {
             (mod_mask, self.keys.m),
             (mod_mask, self.keys.f),
             (mod_mask | ModMask::SHIFT, self.keys.comma),
+            (mod_mask | ModMask::SHIFT, self.keys.minus),
             (mod_mask | ModMask::SHIFT, self.keys.period),
             (mod_mask | ModMask::SHIFT, self.keys.e),
             (mod_mask | ModMask::SHIFT, self.keys.r),
@@ -685,6 +875,10 @@ impl Wm {
         for &kc in &self.keys.ws {
             bindings.push((mod_mask, kc));
             bindings.push((mod_mask | ModMask::SHIFT, kc));
+        }
+
+        for bind in &self.custom_binds {
+            bindings.push((bind.mods, bind.keycode));
         }
 
         let ignored = [
@@ -819,22 +1013,26 @@ impl Wm {
     }
 
     fn reload_config(&mut self) -> Result<(), Box<dyn Error>> {
-        let old_mod = self.config.mod_mask();
         self.config = Config::load();
+        self.custom_binds = resolve_custom_binds(&self.conn, &self.config);
 
-        if self.config.mod_mask() != old_mod {
-            self.conn.ungrab_key(0, self.root, ModMask::ANY)?;
-            self.conn
-                .ungrab_button(ButtonIndex::ANY, self.root, ModMask::ANY)?;
-            self.grab_inputs()?;
-        }
+        self.conn.ungrab_key(0, self.root, ModMask::ANY)?;
+        self.conn
+            .ungrab_button(ButtonIndex::ANY, self.root, ModMask::ANY)?;
+        self.grab_inputs()?;
 
         self.reload_monitors()?;
         self.recompute_struts()?;
         self.tile_all()?;
-        let cur_focus = self.workspaces[self.current_ws()].focused;
+        let cur_focus = self
+            .scratchpad_focused
+            .or(self.workspaces[self.current_ws()].focused);
         self.focus(cur_focus)?;
-        eprintln!("[hexwm] Reloaded config.toml");
+        eprintln!(
+            "[hexwm] Reloaded config.toml (custom binds: {}, rules: {})",
+            self.custom_binds.len(),
+            self.config.rules.len()
+        );
         Ok(())
     }
 
@@ -859,6 +1057,8 @@ impl Wm {
                                 }
                                 self.focus(Some(ev.event))?;
                             }
+                        } else if self.scratchpad_visible && self.scratchpad.contains(&ev.event) {
+                            self.focus(Some(ev.event))?;
                         }
                     }
                 }
@@ -874,9 +1074,11 @@ impl Wm {
                 }
                 _ => {}
             }
+            self.notify_bar();
             self.conn.flush()?;
         }
 
+        let _ = std::fs::remove_file(&self.ipc_path);
         let _ = self.conn.destroy_window(self.wm_check_win);
         self.conn.flush()?;
         Ok(())
@@ -886,6 +1088,86 @@ impl Wm {
         self.workspaces
             .iter()
             .position(|ws| ws.clients.contains(&win))
+    }
+
+    fn get_window_class(&self, win: Window) -> (String, String) {
+        let reply = self
+            .conn
+            .get_property(false, win, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256)
+            .ok()
+            .and_then(|c| c.reply().ok());
+        let Some(r) = reply else {
+            return (String::new(), String::new());
+        };
+        let mut parts = r.value.split(|&b| b == 0);
+        let instance = parts
+            .next()
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .unwrap_or_default();
+        let class = parts
+            .next()
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .unwrap_or_default();
+        (instance, class)
+    }
+
+    fn get_window_title(&self, win: Window) -> String {
+        for atom in [self.atoms.net_wm_name, Atom::from(AtomEnum::WM_NAME)] {
+            if let Some(r) = self
+                .conn
+                .get_property(false, win, atom, NONE, 0, 256)
+                .ok()
+                .and_then(|c| c.reply().ok())
+            {
+                if !r.value.is_empty() {
+                    return String::from_utf8_lossy(&r.value).into_owned();
+                }
+            }
+        }
+        String::new()
+    }
+
+    fn match_rules(&self, win: Window) -> MatchedRule {
+        let mut matched = MatchedRule::default();
+        if self.config.rules.is_empty() {
+            return matched;
+        }
+
+        let (instance, class) = self.get_window_class(win);
+        let title = self.get_window_title(win);
+        let inst_l = instance.to_lowercase();
+        let class_l = class.to_lowercase();
+        let title_l = title.to_lowercase();
+
+        for rule in &self.config.rules {
+            if rule.class.is_none() && rule.title.is_none() {
+                continue;
+            }
+            if let Some(ref c) = rule.class {
+                let needle = c.to_lowercase();
+                if !inst_l.contains(&needle) && !class_l.contains(&needle) {
+                    continue;
+                }
+            }
+            if let Some(ref t) = rule.title {
+                let needle = t.to_lowercase();
+                if !title_l.contains(&needle) {
+                    continue;
+                }
+            }
+            if rule.floating.is_some() {
+                matched.floating = rule.floating;
+            }
+            if let Some(ws) = rule.workspace {
+                if (1..=NUM_WORKSPACES).contains(&ws) {
+                    matched.workspace = Some(ws - 1);
+                }
+            }
+            if rule.fullscreen.is_some() {
+                matched.fullscreen = rule.fullscreen;
+            }
+        }
+        matched
     }
 
     fn should_auto_float(&self, win: Window) -> bool {
@@ -983,6 +1265,14 @@ impl Wm {
             return Ok(());
         }
 
+        if self.scratchpad.contains(&ev.window) {
+            if !self.scratchpad_visible {
+                self.toggle_scratchpad()?;
+            }
+            self.focus(Some(ev.window))?;
+            return Ok(());
+        }
+
         if let Some(ws_idx) = self.find_client_ws(ev.window) {
             if let Some(mon_idx) = self.find_monitor_for_ws(ws_idx) {
                 self.conn.map_window(ev.window)?;
@@ -994,30 +1284,39 @@ impl Wm {
             return Ok(());
         }
 
-        let cur_ws = self.current_ws();
-        if let Some(prev_fs) = self.workspaces[cur_ws].fullscreen {
+        let rule = self.match_rules(ev.window);
+        let target_ws = rule.workspace.unwrap_or_else(|| self.current_ws());
+        let target_mon = self.find_monitor_for_ws(target_ws);
+
+        if let Some(prev_fs) = self.workspaces[target_ws].fullscreen {
             if prev_fs != ev.window {
                 self.set_fullscreen(prev_fs, false)?;
             }
         }
 
-        self.workspaces[cur_ws].clients.push(ev.window);
-        self.set_window_desktop(ev.window, cur_ws);
+        self.workspaces[target_ws].clients.push(ev.window);
+        self.set_window_desktop(ev.window, target_ws);
 
         let attrs = ChangeWindowAttributesAux::new().event_mask(EventMask::ENTER_WINDOW);
         let _ = self.conn.change_window_attributes(ev.window, &attrs);
 
-        let ws_is_floating = self.workspaces[cur_ws].layout == Layout::Floating;
-        let auto_float = self.should_auto_float(ev.window);
+        let ws_is_floating = self.workspaces[target_ws].layout == Layout::Floating;
+        let auto_float = rule
+            .floating
+            .unwrap_or_else(|| self.should_auto_float(ev.window));
         if auto_float {
             self.floating.insert(ev.window);
         }
         if ws_is_floating || auto_float {
-            let idx = self.workspaces[cur_ws].clients.len().saturating_sub(1) as i32;
-            self.center_floating_window(self.focused_mon, ev.window, auto_float, (idx % 5) * 28);
+            let idx = self.workspaces[target_ws].clients.len().saturating_sub(1) as i32;
+            let mon_for_center = target_mon
+                .or(self.workspaces[target_ws].home_mon)
+                .filter(|&m| m < self.monitors.len())
+                .unwrap_or(self.focused_mon);
+            self.center_floating_window(mon_for_center, ev.window, auto_float, (idx % 5) * 28);
         }
 
-        let wants_fullscreen = self
+        let ewmh_fullscreen = self
             .conn
             .get_property(
                 false,
@@ -1035,15 +1334,28 @@ impl Wm {
                     .map(|mut atoms| atoms.any(|a| a == self.atoms.net_wm_state_fullscreen))
             })
             .unwrap_or(false);
+        let wants_fullscreen = rule.fullscreen.unwrap_or(ewmh_fullscreen);
 
-        self.conn.map_window(ev.window)?;
         self.update_client_list()?;
-        if wants_fullscreen {
-            self.set_fullscreen(ev.window, true)?;
+
+        if let Some(mon_idx) = target_mon {
+            self.conn.map_window(ev.window)?;
+            if wants_fullscreen {
+                self.set_fullscreen(ev.window, true)?;
+            } else {
+                self.tile_monitor(mon_idx)?;
+            }
+            if mon_idx == self.focused_mon {
+                self.focus(Some(ev.window))?;
+            } else {
+                self.workspaces[target_ws].focused = Some(ev.window);
+            }
         } else {
-            self.tile_monitor(self.focused_mon)?;
+            self.workspaces[target_ws].focused = Some(ev.window);
+            if wants_fullscreen {
+                self.set_fullscreen(ev.window, true)?;
+            }
         }
-        self.focus(Some(ev.window))?;
         Ok(())
     }
 
@@ -1094,7 +1406,8 @@ impl Wm {
             aux = aux.height(u32::from(ev.height));
         }
         if mask & u16::from(ConfigWindow::BORDER_WIDTH) != 0 {
-            let is_managed = self.find_client_ws(ev.window).is_some();
+            let is_managed =
+                self.find_client_ws(ev.window).is_some() || self.scratchpad.contains(&ev.window);
             let bw = if is_managed {
                 self.config.border_width
             } else {
@@ -1113,6 +1426,11 @@ impl Wm {
     }
 
     fn on_client_message(&mut self, ev: ClientMessageEvent) -> Result<(), Box<dyn Error>> {
+        if ev.type_ == self.atoms.hexwm_ipc_wake {
+            self.process_ipc()?;
+            return Ok(());
+        }
+
         if ev.type_ == self.atoms.net_wm_state {
             let data = ev.data.as_data32();
             let action = data[0];
@@ -1163,6 +1481,32 @@ impl Wm {
         if win == NONE {
             return Ok(());
         }
+
+        if self.scratchpad_visible && self.scratchpad.contains(&win) {
+            let mode = if ev.detail == u8::from(ButtonIndex::M1) {
+                DragMode::Move
+            } else if ev.detail == u8::from(ButtonIndex::M3) {
+                DragMode::Resize
+            } else {
+                self.focus(Some(win))?;
+                return Ok(());
+            };
+            self.focus(Some(win))?;
+            if let Ok(geom) = self.conn.get_geometry(win)?.reply() {
+                self.drag = Some(DragState {
+                    win,
+                    mode,
+                    start_root_x: i32::from(ev.root_x),
+                    start_root_y: i32::from(ev.root_y),
+                    start_win_x: i32::from(geom.x),
+                    start_win_y: i32::from(geom.y),
+                    start_win_w: i32::from(geom.width),
+                    start_win_h: i32::from(geom.height),
+                });
+            }
+            return Ok(());
+        }
+
         let Some(ws_idx) = self.find_client_ws(win) else {
             return Ok(());
         };
@@ -1352,7 +1696,7 @@ impl Wm {
                 } else {
                     let moved = (px - drag.start_root_x).abs() > 10
                         || (py - drag.start_root_y).abs() > 10;
-                    if moved {
+                    if moved && self.workspaces[src_ws].layout == Layout::Tiling {
                         if let Some(other) = self.find_tiled_window_at(dst_mon, px, py, drag.win) {
                             let clients = &mut self.workspaces[src_ws].clients;
                             if let (Some(a), Some(b)) = (
@@ -1377,6 +1721,13 @@ impl Wm {
     fn on_key_press(&mut self, ev: KeyPressEvent) -> Result<(), Box<dyn Error>> {
         let clean_state =
             u16::from(ev.state) & !(u16::from(KeyButMask::LOCK) | u16::from(KeyButMask::MOD2));
+
+        for bind in &self.custom_binds {
+            if ev.detail == bind.keycode && clean_state == u16::from(bind.mods) {
+                spawn_shell(&bind.exec);
+                return Ok(());
+            }
+        }
 
         let mod_mask = self.config.mod_mask();
         let mod_only = u16::from(mod_mask);
@@ -1408,11 +1759,15 @@ impl Wm {
                 self.focus_monitor(-1)?;
             } else if ev.detail == self.keys.period {
                 self.focus_monitor(1)?;
+            } else if ev.detail == self.keys.minus {
+                self.toggle_scratchpad()?;
             } else if ev.detail == self.keys.f {
-                let cur_ws = self.current_ws();
-                if let Some(win) = self.workspaces[cur_ws].focused {
-                    let enable = self.workspaces[cur_ws].fullscreen != Some(win);
-                    self.set_fullscreen(win, enable)?;
+                if self.scratchpad_focused.is_none() {
+                    let cur_ws = self.current_ws();
+                    if let Some(win) = self.workspaces[cur_ws].focused {
+                        let enable = self.workspaces[cur_ws].fullscreen != Some(win);
+                        self.set_fullscreen(win, enable)?;
+                    }
                 }
             } else if let Some(ws_idx) = ws_keys.iter().position(|&kc| kc == ev.detail) {
                 self.switch_workspace(ws_idx)?;
@@ -1422,6 +1777,8 @@ impl Wm {
                 self.running = false;
             } else if ev.detail == self.keys.r {
                 self.reload_config()?;
+            } else if ev.detail == self.keys.minus {
+                self.move_to_scratchpad()?;
             } else if ev.detail == self.keys.comma {
                 self.move_focused_to_monitor(-1)?;
             } else if ev.detail == self.keys.period {
@@ -1488,12 +1845,11 @@ impl Wm {
         Ok(())
     }
 
-    fn toggle_layout(&mut self) -> Result<(), Box<dyn Error>> {
+    fn set_layout(&mut self, new_layout: Layout) -> Result<(), Box<dyn Error>> {
         let cur_ws = self.current_ws();
-        let new_layout = match self.workspaces[cur_ws].layout {
-            Layout::Tiling => Layout::Floating,
-            Layout::Floating => Layout::Tiling,
-        };
+        if self.workspaces[cur_ws].layout == new_layout {
+            return Ok(());
+        }
         self.workspaces[cur_ws].layout = new_layout;
 
         match new_layout {
@@ -1510,6 +1866,9 @@ impl Wm {
                 }
                 eprintln!("[hexwm] Workspace {} -> TILING", cur_ws + 1);
             }
+            Layout::Monocle => {
+                eprintln!("[hexwm] Workspace {} -> MONOCLE", cur_ws + 1);
+            }
         }
 
         self.tile_monitor(self.focused_mon)?;
@@ -1518,10 +1877,123 @@ impl Wm {
         Ok(())
     }
 
+    fn toggle_layout(&mut self) -> Result<(), Box<dyn Error>> {
+        let cur_ws = self.current_ws();
+        let next = match self.workspaces[cur_ws].layout {
+            Layout::Tiling => Layout::Monocle,
+            Layout::Monocle => Layout::Floating,
+            Layout::Floating => Layout::Tiling,
+        };
+        self.set_layout(next)
+    }
+
+    fn toggle_scratchpad(&mut self) -> Result<(), Box<dyn Error>> {
+        if self.scratchpad.is_empty() {
+            return Ok(());
+        }
+
+        if self.scratchpad_visible {
+            for &win in &self.scratchpad {
+                *self.ignore_unmap.entry(win).or_insert(0) += 1;
+                let _ = self.conn.unmap_window(win);
+            }
+            self.scratchpad_visible = false;
+            self.scratchpad_focused = None;
+            let cur_ws = self.current_ws();
+            let next = self.workspaces[cur_ws]
+                .focused
+                .or_else(|| self.workspaces[cur_ws].clients.first().copied());
+            self.focus(next)?;
+        } else {
+            self.scratchpad_visible = true;
+            for (i, &win) in self.scratchpad.iter().enumerate() {
+                self.center_floating_window(self.focused_mon, win, true, ((i as i32) % 5) * 24);
+                let _ = self.conn.map_window(win);
+            }
+            let target = self.scratchpad.last().copied();
+            self.focus(target)?;
+        }
+        Ok(())
+    }
+
+    fn move_to_scratchpad(&mut self) -> Result<(), Box<dyn Error>> {
+        if let Some(win) = self.scratchpad_focused {
+            self.scratchpad.retain(|&w| w != win);
+            self.scratchpad_focused = None;
+            if self.scratchpad.is_empty() {
+                self.scratchpad_visible = false;
+            }
+            let cur_ws = self.current_ws();
+            self.floating.remove(&win);
+            self.workspaces[cur_ws].clients.push(win);
+            self.set_window_desktop(win, cur_ws);
+            self.update_client_list()?;
+            self.tile_monitor(self.focused_mon)?;
+            self.focus(Some(win))?;
+            eprintln!("[hexwm] Restored 0x{:x} from scratchpad", win);
+            return Ok(());
+        }
+
+        let cur_ws = self.current_ws();
+        let Some(win) = self.workspaces[cur_ws].focused else {
+            return Ok(());
+        };
+        if self.workspaces[cur_ws].fullscreen == Some(win) {
+            self.set_fullscreen(win, false)?;
+        }
+        let Some(pos) = self.workspaces[cur_ws]
+            .clients
+            .iter()
+            .position(|&w| w == win)
+        else {
+            return Ok(());
+        };
+
+        if self.drag.as_ref().is_some_and(|d| d.win == win) {
+            self.drag = None;
+        }
+        self.floating.remove(&win);
+
+        let cur = &mut self.workspaces[cur_ws];
+        cur.clients.remove(pos);
+        let next_focus = if cur.clients.is_empty() {
+            None
+        } else {
+            Some(cur.clients[pos.min(cur.clients.len() - 1)])
+        };
+
+        if self.scratchpad_visible {
+            for &sp in &self.scratchpad {
+                *self.ignore_unmap.entry(sp).or_insert(0) += 1;
+                let _ = self.conn.unmap_window(sp);
+            }
+            self.scratchpad_visible = false;
+        }
+
+        self.center_floating_window(self.focused_mon, win, false, 0);
+        *self.ignore_unmap.entry(win).or_insert(0) += 1;
+        let _ = self.conn.unmap_window(win);
+
+        self.scratchpad.push(win);
+        self.set_window_desktop(win, 0xFFFF_FFFF);
+        self.update_client_list()?;
+        self.tile_monitor(self.focused_mon)?;
+        self.focus(next_focus)?;
+        eprintln!(
+            "[hexwm] Sent 0x{:x} to scratchpad (total: {})",
+            win,
+            self.scratchpad.len()
+        );
+        Ok(())
+    }
+
     fn toggle_floating(&mut self) -> Result<(), Box<dyn Error>> {
+        if self.scratchpad_focused.is_some() {
+            return Ok(());
+        }
         let cur_ws = self.current_ws();
         if self.workspaces[cur_ws].layout == Layout::Floating {
-            return self.toggle_layout();
+            return self.set_layout(Layout::Tiling);
         }
 
         let Some(win) = self.workspaces[cur_ws].focused else {
@@ -1744,6 +2216,27 @@ impl Wm {
             self.drag = None;
         }
 
+        if let Some(pos) = self.scratchpad.iter().position(|&w| w == win) {
+            self.scratchpad.remove(pos);
+            if self.scratchpad.is_empty() {
+                self.scratchpad_visible = false;
+            }
+            self.update_client_list()?;
+            if self.scratchpad_focused == Some(win) {
+                self.scratchpad_focused = None;
+                let cur_ws = self.current_ws();
+                let next = if self.scratchpad_visible {
+                    self.scratchpad.last().copied()
+                } else {
+                    None
+                }
+                .or(self.workspaces[cur_ws].focused)
+                .or_else(|| self.workspaces[cur_ws].clients.first().copied());
+                self.focus(next)?;
+            }
+            return Ok(());
+        }
+
         let Some(ws_idx) = self.find_client_ws(win) else {
             return Ok(());
         };
@@ -1778,7 +2271,13 @@ impl Wm {
 
     fn focus(&mut self, target: Option<Window>) -> Result<(), Box<dyn Error>> {
         let cur_ws = self.current_ws();
-        self.workspaces[cur_ws].focused = target;
+        let is_sp = target.is_some_and(|w| self.scratchpad.contains(&w));
+        if is_sp {
+            self.scratchpad_focused = target;
+        } else {
+            self.scratchpad_focused = None;
+            self.workspaces[cur_ws].focused = target;
+        }
 
         let col_active = self.config.active_color();
         let col_float = self.config.float_active_color();
@@ -1804,8 +2303,48 @@ impl Wm {
             }
         }
 
+        if self.scratchpad_visible {
+            for &win in &self.scratchpad {
+                let color = if Some(win) == target {
+                    col_float
+                } else {
+                    col_inactive
+                };
+                let _ = self.conn.change_window_attributes(
+                    win,
+                    &ChangeWindowAttributesAux::new().border_pixel(color),
+                );
+            }
+        }
+
         if let Some(win) = target {
-            if self.is_floating_on(cur_ws, win) && self.workspaces[cur_ws].fullscreen.is_none() {
+            let is_monocle_tiled = self.workspaces[cur_ws].layout == Layout::Monocle
+                && !self.floating.contains(&win)
+                && !is_sp;
+            if is_monocle_tiled && self.workspaces[cur_ws].fullscreen.is_none() {
+                let _ = self
+                    .conn
+                    .configure_window(win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
+                for &fw in &self.workspaces[cur_ws].clients {
+                    if self.floating.contains(&fw) {
+                        let _ = self.conn.configure_window(
+                            fw,
+                            &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+                        );
+                    }
+                }
+                if self.scratchpad_visible {
+                    for &sp in &self.scratchpad {
+                        let _ = self.conn.configure_window(
+                            sp,
+                            &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+                        );
+                    }
+                }
+            } else if is_sp
+                || (self.is_floating_on(cur_ws, win)
+                    && self.workspaces[cur_ws].fullscreen.is_none())
+            {
                 let _ = self
                     .conn
                     .configure_window(win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
@@ -1828,6 +2367,21 @@ impl Wm {
     }
 
     fn cycle_focus(&mut self, dir: isize) -> Result<(), Box<dyn Error>> {
+        if let Some(sp_win) = self.scratchpad_focused {
+            let len = self.scratchpad.len();
+            if len < 2 {
+                return Ok(());
+            }
+            let current = self
+                .scratchpad
+                .iter()
+                .position(|&w| w == sp_win)
+                .unwrap_or(0);
+            let next_idx = (current as isize + dir).rem_euclid(len as isize) as usize;
+            let next_win = self.scratchpad[next_idx];
+            return self.focus(Some(next_win));
+        }
+
         let cur_ws = self.current_ws();
         let len = self.workspaces[cur_ws].clients.len();
         if len < 2 {
@@ -1887,7 +2441,10 @@ impl Wm {
     }
 
     fn close_focused(&self) -> Result<(), Box<dyn Error>> {
-        let Some(win) = self.workspaces[self.current_ws()].focused else {
+        let Some(win) = self
+            .scratchpad_focused
+            .or(self.workspaces[self.current_ws()].focused)
+        else {
             return Ok(());
         };
 
@@ -1932,63 +2489,113 @@ impl Wm {
         let gap = self.config.gap;
         let border = self.config.border_width;
 
-        if ws.layout == Layout::Tiling {
-            let tiled: Vec<Window> = ws
-                .clients
-                .iter()
-                .copied()
-                .filter(|w| !self.floating.contains(w))
-                .collect();
+        match ws.layout {
+            Layout::Tiling => {
+                let tiled: Vec<Window> = ws
+                    .clients
+                    .iter()
+                    .copied()
+                    .filter(|w| !self.floating.contains(w))
+                    .collect();
 
-            let n = tiled.len();
-            if n == 1 {
-                let w = ww.saturating_sub(2 * gap + 2 * border).max(1);
-                let h = wh.saturating_sub(2 * gap + 2 * border).max(1);
-                self.place_window(tiled[0], wx + gap as i32, wy + gap as i32, w, h)?;
-            } else if n > 1 {
-                let master_area_w = ((ww as f32) * ws.master_ratio) as u32;
-                let master_w = master_area_w
-                    .saturating_sub(gap + gap / 2 + 2 * border)
-                    .max(1);
-                let master_h = wh.saturating_sub(2 * gap + 2 * border).max(1);
-                self.place_window(
-                    tiled[0],
-                    wx + gap as i32,
-                    wy + gap as i32,
-                    master_w,
-                    master_h,
-                )?;
+                let n = tiled.len();
+                if n == 1 {
+                    let w = ww.saturating_sub(2 * gap + 2 * border).max(1);
+                    let h = wh.saturating_sub(2 * gap + 2 * border).max(1);
+                    self.place_window(tiled[0], wx + gap as i32, wy + gap as i32, w, h)?;
+                } else if n > 1 {
+                    let master_area_w = ((ww as f32) * ws.master_ratio) as u32;
+                    let master_w = master_area_w
+                        .saturating_sub(gap + gap / 2 + 2 * border)
+                        .max(1);
+                    let master_h = wh.saturating_sub(2 * gap + 2 * border).max(1);
+                    self.place_window(
+                        tiled[0],
+                        wx + gap as i32,
+                        wy + gap as i32,
+                        master_w,
+                        master_h,
+                    )?;
 
-                let stack_count = (n - 1) as u32;
-                let stack_x = wx + (master_area_w + gap / 2) as i32;
-                let stack_w = ww
-                    .saturating_sub(master_area_w + gap + gap / 2 + 2 * border)
-                    .max(1);
-                let usable_h = wh.saturating_sub(gap * (stack_count + 1));
-                let cell_h = usable_h / stack_count;
+                    let stack_count = (n - 1) as u32;
+                    let stack_x = wx + (master_area_w + gap / 2) as i32;
+                    let stack_w = ww
+                        .saturating_sub(master_area_w + gap + gap / 2 + 2 * border)
+                        .max(1);
+                    let usable_h = wh.saturating_sub(gap * (stack_count + 1));
+                    let cell_h = usable_h / stack_count;
 
-                for (i, &win) in tiled[1..].iter().enumerate() {
-                    let y = wy + (gap + (i as u32) * (cell_h + gap)) as i32;
-                    let h = cell_h.saturating_sub(2 * border).max(1);
-                    self.place_window(win, stack_x, y, stack_w, h)?;
+                    for (i, &win) in tiled[1..].iter().enumerate() {
+                        let y = wy + (gap + (i as u32) * (cell_h + gap)) as i32;
+                        let h = cell_h.saturating_sub(2 * border).max(1);
+                        self.place_window(win, stack_x, y, stack_w, h)?;
+                    }
+                }
+
+                for &win in &ws.clients {
+                    if self.floating.contains(&win) {
+                        let _ = self.conn.configure_window(
+                            win,
+                            &ConfigureWindowAux::new()
+                                .border_width(border)
+                                .stack_mode(StackMode::ABOVE),
+                        );
+                    }
                 }
             }
+            Layout::Monocle => {
+                let tiled: Vec<Window> = ws
+                    .clients
+                    .iter()
+                    .copied()
+                    .filter(|w| !self.floating.contains(w))
+                    .collect();
 
-            for &win in &ws.clients {
-                if self.floating.contains(&win) {
+                let w = ww.saturating_sub(2 * gap + 2 * border).max(1);
+                let h = wh.saturating_sub(2 * gap + 2 * border).max(1);
+                for &win in &tiled {
+                    self.place_window(win, wx + gap as i32, wy + gap as i32, w, h)?;
+                }
+
+                let top_tiled = ws
+                    .focused
+                    .filter(|f| tiled.contains(f))
+                    .or_else(|| tiled.first().copied());
+                if let Some(win) = top_tiled {
                     let _ = self.conn.configure_window(
                         win,
-                        &ConfigureWindowAux::new()
-                            .border_width(border)
-                            .stack_mode(StackMode::ABOVE),
+                        &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+                    );
+                }
+
+                for &win in &ws.clients {
+                    if self.floating.contains(&win) {
+                        let _ = self.conn.configure_window(
+                            win,
+                            &ConfigureWindowAux::new()
+                                .border_width(border)
+                                .stack_mode(StackMode::ABOVE),
+                        );
+                    }
+                }
+            }
+            Layout::Floating => {
+                for &win in &ws.clients {
+                    let _ = self.conn.configure_window(
+                        win,
+                        &ConfigureWindowAux::new().border_width(border),
                     );
                 }
             }
-        } else {
-            for &win in &ws.clients {
+        }
+
+        if self.scratchpad_visible {
+            for &win in &self.scratchpad {
                 let _ = self.conn.configure_window(
                     win,
-                    &ConfigureWindowAux::new().border_width(border),
+                    &ConfigureWindowAux::new()
+                        .border_width(border)
+                        .stack_mode(StackMode::ABOVE),
                 );
             }
         }
@@ -2025,6 +2632,157 @@ impl Wm {
             .border_width(self.config.border_width);
         let _ = self.conn.configure_window(win, &aux);
         Ok(())
+    }
+}
+
+fn ipc_socket_path() -> PathBuf {
+    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
+        if !dir.is_empty() {
+            return PathBuf::from(dir).join("hexwm.sock");
+        }
+    }
+    PathBuf::from("/tmp/hexwm.sock")
+}
+
+fn start_ipc_server(
+    path: PathBuf,
+    wake_win: Window,
+    wake_atom: Atom,
+) -> Result<Receiver<(String, mpsc::Sender<String>)>, Box<dyn Error>> {
+    let _ = std::fs::remove_file(&path);
+    let listener = UnixListener::bind(&path)?;
+    let (tx, rx) = mpsc::channel::<(String, mpsc::Sender<String>)>();
+
+    std::thread::spawn(move || {
+        let wake_conn = RustConnection::connect(None).ok().map(|(c, _)| c);
+        for stream in listener.incoming().flatten() {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+            let mut line = String::new();
+            let read_ok = {
+                let mut reader = BufReader::new(&stream);
+                reader.read_line(&mut line).is_ok()
+            };
+            if !read_ok {
+                continue;
+            }
+            let cmd = line.trim().to_string();
+            if cmd.is_empty() {
+                continue;
+            }
+
+            let (resp_tx, resp_rx) = mpsc::channel();
+            if tx.send((cmd, resp_tx)).is_err() {
+                break;
+            }
+
+            if let Some(ref conn) = wake_conn {
+                let msg = ClientMessageEvent::new(32, wake_win, wake_atom, [0; 5]);
+                let _ = conn.send_event(false, wake_win, EventMask::NO_EVENT, msg);
+                let _ = conn.flush();
+            }
+
+            let reply = resp_rx
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap_or_else(|_| "err: timeout".into());
+            let mut out = stream;
+            let _ = writeln!(out, "{}", reply);
+        }
+    });
+
+    Ok(rx)
+}
+
+fn resolve_custom_binds(conn: &RustConnection, config: &Config) -> Vec<CustomBind> {
+    let mut resolved = Vec::new();
+    for b in &config.binds {
+        if b.exec.trim().is_empty() {
+            continue;
+        }
+        let Some(keysym) = parse_keysym(&b.key) else {
+            eprintln!("[hexwm] Unknown key '{}' in config.toml, skipping", b.key);
+            continue;
+        };
+        let Some(keycode) = keysym_to_keycode(conn, keysym) else {
+            eprintln!(
+                "[hexwm] Key '{}' not found in current keymap, skipping",
+                b.key
+            );
+            continue;
+        };
+        resolved.push(CustomBind {
+            mods: config.parse_mods(&b.mods),
+            keycode,
+            exec: b.exec.clone(),
+        });
+    }
+    resolved
+}
+
+fn parse_keysym(name: &str) -> Option<Keysym> {
+    let s = name.trim();
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        return u32::from_str_radix(hex, 16).ok();
+    }
+    if s.len() == 1 {
+        let b = s.as_bytes()[0];
+        if b.is_ascii_alphanumeric() {
+            return Some(u32::from(b.to_ascii_lowercase()));
+        }
+    }
+    match s.to_lowercase().as_str() {
+        "return" | "enter" => Some(0xff0d),
+        "space" => Some(0x0020),
+        "tab" => Some(0xff09),
+        "escape" | "esc" => Some(0xff1b),
+        "backspace" => Some(0xff08),
+        "delete" | "del" => Some(0xffff),
+        "insert" => Some(0xff63),
+        "home" => Some(0xff50),
+        "end" => Some(0xff57),
+        "page_up" | "pageup" | "prior" => Some(0xff55),
+        "page_down" | "pagedown" | "next" => Some(0xff56),
+        "left" => Some(0xff51),
+        "up" => Some(0xff52),
+        "right" => Some(0xff53),
+        "down" => Some(0xff54),
+        "print" | "printscreen" => Some(0xff61),
+        "pause" => Some(0xff13),
+        "minus" | "-" => Some(0x002d),
+        "equal" | "=" => Some(0x003d),
+        "bracketleft" | "[" => Some(0x005b),
+        "bracketright" | "]" => Some(0x005d),
+        "grave" | "`" => Some(0x0060),
+        "semicolon" | ";" => Some(0x003b),
+        "apostrophe" | "'" => Some(0x0027),
+        "comma" | "," => Some(0x002c),
+        "period" | "." => Some(0x002e),
+        "slash" | "/" => Some(0x002f),
+        "backslash" | "\\" => Some(0x005c),
+        "f1" => Some(0xffbe),
+        "f2" => Some(0xffbf),
+        "f3" => Some(0xffc0),
+        "f4" => Some(0xffc1),
+        "f5" => Some(0xffc2),
+        "f6" => Some(0xffc3),
+        "f7" => Some(0xffc4),
+        "f8" => Some(0xffc5),
+        "f9" => Some(0xffc6),
+        "f10" => Some(0xffc7),
+        "f11" => Some(0xffc8),
+        "f12" => Some(0xffc9),
+        "xf86audiolowervolume" => Some(0x1008ff11),
+        "xf86audiomute" => Some(0x1008ff12),
+        "xf86audioraisevolume" => Some(0x1008ff13),
+        "xf86audioplay" => Some(0x1008ff14),
+        "xf86audiostop" => Some(0x1008ff15),
+        "xf86audioprev" => Some(0x1008ff16),
+        "xf86audionext" => Some(0x1008ff17),
+        "xf86audiomicmute" => Some(0x1008ffb2),
+        "xf86monbrightnessup" => Some(0x1008ff02),
+        "xf86monbrightnessdown" => Some(0x1008ff03),
+        "xf86calculator" => Some(0x1008ff1d),
+        _ => None,
     }
 }
 
