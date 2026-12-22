@@ -1,5 +1,5 @@
 use std::env;
-use std::io::{Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process;
@@ -16,7 +16,7 @@ fn ipc_socket_path() -> PathBuf {
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
-        eprintln!("Usage: hexwmctl <reload|restart|layout [tiling|monocle|floating|next]|layout-tag|status|workspace <1-9>|focus <next|prev>|scratchpad [name]|close|quit>");
+        eprintln!("Usage: hexwmctl <reload|restart|layout [tiling|monocle|floating|next]|layout-tag|status [--json]|clients [--json]|subscribe|workspace <1-9>|focus <next|prev|win_id>|scratchpad [name]|close|quit>");
         process::exit(1);
     }
 
@@ -33,6 +33,29 @@ fn main() {
     if let Err(e) = writeln!(stream, "{}", cmd) {
         eprintln!("hexwmctl: write failed: {}", e);
         process::exit(1);
+    }
+
+    if args[0] == "subscribe" {
+        let mut reader = BufReader::new(stream);
+        let stdout = io::stdout();
+        let mut out = stdout.lock();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if out.write_all(line.as_bytes()).is_err() || out.flush().is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    eprintln!("hexwmctl: stream read failed: {}", e);
+                    process::exit(1);
+                }
+            }
+        }
+        return;
     }
 
     let mut reply = String::new();

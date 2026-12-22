@@ -261,8 +261,10 @@ struct Wm {
     scratchpad_binds: Vec<ScratchpadBind>,
     atoms: Atoms,
     ipc_rx: Option<Receiver<(String, mpsc::Sender<String>)>>,
+    ipc_subscribers: std::sync::Arc<std::sync::Mutex<Vec<std::os::unix::net::UnixStream>>>,
     ipc_path: PathBuf,
     last_bar_tag: String,
+    last_ipc_state: String,
     running: bool,
     restart_requested: bool,
 }
@@ -388,8 +390,10 @@ impl Wm {
             scratchpad_binds,
             atoms,
             ipc_rx: None,
+            ipc_subscribers: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             ipc_path,
             last_bar_tag: String::new(),
+            last_ipc_state: String::new(),
             running: true,
             restart_requested: false,
         };
@@ -404,6 +408,7 @@ impl Wm {
             wm.ipc_path.clone(),
             wm.wm_check_win,
             wm.atoms.hexwm_ipc_wake,
+            wm.ipc_subscribers.clone(),
         ) {
             Ok(rx) => {
                 wm.ipc_rx = Some(rx);
@@ -480,12 +485,286 @@ impl Wm {
         }
     }
 
+    fn build_state_json(&self) -> String {
+        let ws_idx = self.current_ws();
+        let ws = &self.workspaces[ws_idx];
+        let focused_win = self.scratchpad_focused.or(ws.focused);
+        let (focused_id, focused_class, focused_title) = match focused_win {
+            Some(win) => {
+                let (inst, cls) = self.get_window_class(win);
+                let cname = if !cls.is_empty() { cls } else { inst };
+                let title = self.get_window_title(win);
+                (
+                    format!("\"0x{:x}\"", win),
+                    json_escape(&cname),
+                    json_escape(&title),
+                )
+            }
+            None => ("null".into(), String::new(), String::new()),
+        };
+
+        let occupied: Vec<String> = self
+            .workspaces
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| !w.clients.is_empty())
+            .map(|(i, _)| (i + 1).to_string())
+            .collect();
+
+        let urgent_ws: Vec<String> = self
+            .workspaces
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| w.clients.iter().any(|c| self.urgent.contains(c)))
+            .map(|(i, _)| (i + 1).to_string())
+            .collect();
+
+        let sp_count = self.scratchpad.len()
+            + self
+                .named_scratchpads
+                .values()
+                .filter(|s| s.win.is_some())
+                .count();
+
+        format!(
+            "{{\"event\":\"state\",\"monitor\":{},\"workspace\":{},\"layout\":\"{}\",\"layout_tag\":\"{}\",\"focused_id\":{},\"focused_class\":\"{}\",\"focused_title\":\"{}\",\"clients\":{},\"scratchpad\":{},\"occupied\":[{}],\"urgent\":[{}]}}",
+            self.focused_mon,
+            ws_idx + 1,
+            ws.layout.as_str(),
+            json_escape(&self.layout_tag()),
+            focused_id,
+            focused_class,
+            focused_title,
+            ws.clients.len(),
+            sp_count,
+            occupied.join(","),
+            urgent_ws.join(","),
+        )
+    }
+
+    fn format_clients(&self, as_json: bool) -> String {
+        struct Entry {
+            win: Window,
+            instance: String,
+            class: String,
+            title: String,
+            workspace: Option<usize>,
+            monitor: Option<usize>,
+            scratchpad: Option<String>,
+            focused: bool,
+            floating: bool,
+            fullscreen: bool,
+            urgent: bool,
+            visible: bool,
+        }
+
+        let mut entries = Vec::new();
+
+        for (ws_idx, ws) in self.workspaces.iter().enumerate() {
+            let mon_idx = self.find_monitor_for_ws(ws_idx);
+            let visible = mon_idx.is_some();
+            for &win in &ws.clients {
+                let (instance, class) = self.get_window_class(win);
+                let title = self.get_window_title(win);
+                entries.push(Entry {
+                    win,
+                    instance,
+                    class,
+                    title,
+                    workspace: Some(ws_idx + 1),
+                    monitor: mon_idx,
+                    scratchpad: None,
+                    focused: self.is_focused_win(win),
+                    floating: ws.layout == Layout::Floating || self.floating.contains(&win),
+                    fullscreen: ws.fullscreen == Some(win),
+                    urgent: self.urgent.contains(&win),
+                    visible,
+                });
+            }
+        }
+
+        for &win in &self.scratchpad {
+            let (instance, class) = self.get_window_class(win);
+            let title = self.get_window_title(win);
+            entries.push(Entry {
+                win,
+                instance,
+                class,
+                title,
+                workspace: None,
+                monitor: if self.scratchpad_visible {
+                    Some(self.focused_mon)
+                } else {
+                    None
+                },
+                scratchpad: Some("default".into()),
+                focused: self.is_focused_win(win),
+                floating: true,
+                fullscreen: false,
+                urgent: self.urgent.contains(&win),
+                visible: self.scratchpad_visible,
+            });
+        }
+
+        let mut named: Vec<(&String, &NamedScratchpadState)> =
+            self.named_scratchpads.iter().collect();
+        named.sort_by(|(a, _), (b, _)| a.cmp(b));
+        for (name, st) in named {
+            let Some(win) = st.win else {
+                continue;
+            };
+            let (instance, class) = self.get_window_class(win);
+            let title = self.get_window_title(win);
+            entries.push(Entry {
+                win,
+                instance,
+                class,
+                title,
+                workspace: None,
+                monitor: if st.visible {
+                    Some(self.focused_mon)
+                } else {
+                    None
+                },
+                scratchpad: Some(name.clone()),
+                focused: self.is_focused_win(win),
+                floating: true,
+                fullscreen: false,
+                urgent: self.urgent.contains(&win),
+                visible: st.visible,
+            });
+        }
+
+        if as_json {
+            let items: Vec<String> = entries
+                .iter()
+                .map(|e| {
+                    let ws_val = e
+                        .workspace
+                        .map(|w| w.to_string())
+                        .unwrap_or_else(|| "null".into());
+                    let mon_val = e
+                        .monitor
+                        .map(|m| m.to_string())
+                        .unwrap_or_else(|| "null".into());
+                    let sp_val = e
+                        .scratchpad
+                        .as_ref()
+                        .map(|s| format!("\"{}\"", json_escape(s)))
+                        .unwrap_or_else(|| "null".into());
+                    format!(
+                        "{{\"id\":\"0x{:x}\",\"instance\":\"{}\",\"class\":\"{}\",\"title\":\"{}\",\"workspace\":{},\"monitor\":{},\"scratchpad\":{},\"focused\":{},\"floating\":{},\"fullscreen\":{},\"urgent\":{},\"visible\":{}}}",
+                        e.win,
+                        json_escape(&e.instance),
+                        json_escape(&e.class),
+                        json_escape(&e.title),
+                        ws_val,
+                        mon_val,
+                        sp_val,
+                        e.focused,
+                        e.floating,
+                        e.fullscreen,
+                        e.urgent,
+                        e.visible,
+                    )
+                })
+                .collect();
+            return format!("[{}]", items.join(","));
+        }
+
+        entries
+            .iter()
+            .map(|e| {
+                let loc = if let Some(ws) = e.workspace {
+                    format!("ws={}", ws)
+                } else if let Some(ref sp) = e.scratchpad {
+                    format!("sp={}", sp)
+                } else {
+                    "-".into()
+                };
+                let mut flags = String::new();
+                if e.focused {
+                    flags.push('*');
+                }
+                if e.floating {
+                    flags.push('f');
+                }
+                if e.fullscreen {
+                    flags.push('F');
+                }
+                if e.urgent {
+                    flags.push('!');
+                }
+                if flags.is_empty() {
+                    flags.push('-');
+                }
+                let cls = if !e.class.is_empty() {
+                    &e.class
+                } else if !e.instance.is_empty() {
+                    &e.instance
+                } else {
+                    "-"
+                };
+                format!("0x{:08x}\t{}\t[{}]\t{}\t{}", e.win, loc, flags, cls, e.title)
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn focus_window_by_id(&mut self, win: Window) -> Result<(), Box<dyn Error>> {
+        if let Some(ws_idx) = self.find_client_ws(win) {
+            if self.find_monitor_for_ws(ws_idx) != Some(self.focused_mon) {
+                self.switch_workspace(ws_idx)?;
+            }
+            self.focus(Some(win))?;
+            return Ok(());
+        }
+        if self.scratchpad.contains(&win) {
+            if !self.scratchpad_visible {
+                self.toggle_scratchpad()?;
+            }
+            self.focus(Some(win))?;
+            return Ok(());
+        }
+        if let Some(name) = self.find_named_scratchpad_by_win(win) {
+            if !self.is_named_scratchpad_visible(win) {
+                self.toggle_named_scratchpad(&name)?;
+            }
+            self.focus(Some(win))?;
+            return Ok(());
+        }
+        Err(format!("window 0x{:x} not found", win).into())
+    }
+
+    fn broadcast_subscribers(&mut self) {
+        if self.drag.is_some() {
+            return;
+        }
+        let has_subs = self
+            .ipc_subscribers
+            .lock()
+            .map(|s| !s.is_empty())
+            .unwrap_or(false);
+        if !has_subs {
+            return;
+        }
+        let state = self.build_state_json();
+        if state == self.last_ipc_state {
+            return;
+        }
+        self.last_ipc_state = state.clone();
+        if let Ok(mut subs) = self.ipc_subscribers.lock() {
+            subs.retain_mut(|stream| writeln!(stream, "{}", state).is_ok());
+        }
+    }
+
     fn notify_bar(&mut self) {
         let tag = self.layout_tag();
         if tag != self.last_bar_tag {
             self.last_bar_tag = tag;
             spawn_shell("polybar-msg action \"#hexwm.hook.0\" >/dev/null 2>&1");
         }
+        self.broadcast_subscribers();
     }
 
     fn process_ipc(&mut self) -> Result<(), Box<dyn Error>> {
@@ -524,6 +803,16 @@ impl Wm {
                 }
             }
             ["layout-tag"] => self.layout_tag(),
+            ["status", "--json"] | ["status", "-j"] => self.build_state_json(),
+            ["clients"] => self.format_clients(false),
+            ["clients", "--json"] | ["clients", "-j"] | ["clients", "json"] => {
+                self.format_clients(true)
+            }
+            ["__subscribe_snapshot"] => {
+                let state = self.build_state_json();
+                self.last_ipc_state = state.clone();
+                state
+            }
             ["status"] => {
                 let ws_idx = self.current_ws();
                 let ws = &self.workspaces[ws_idx];
@@ -550,15 +839,22 @@ impl Wm {
                 }
                 _ => format!("err: invalid workspace '{}'", n),
             },
-            ["focus", dir] => {
-                let step = match dir.to_lowercase().as_str() {
-                    "next" | "down" => 1,
-                    "prev" | "up" => -1,
-                    _ => return format!("err: unknown focus direction '{}'", dir),
-                };
-                match self.cycle_focus(step) {
-                    Ok(()) => "ok".into(),
-                    Err(e) => format!("err: {}", e),
+            ["focus", arg] => {
+                if let Some(win) = parse_window_id(arg) {
+                    match self.focus_window_by_id(win) {
+                        Ok(()) => "ok".into(),
+                        Err(e) => format!("err: {}", e),
+                    }
+                } else {
+                    let step = match arg.to_lowercase().as_str() {
+                        "next" | "down" => 1,
+                        "prev" | "up" => -1,
+                        _ => return format!("err: unknown focus target '{}'", arg),
+                    };
+                    match self.cycle_focus(step) {
+                        Ok(()) => "ok".into(),
+                        Err(e) => format!("err: {}", e),
+                    }
                 }
             }
             ["scratchpad"] => match self.toggle_scratchpad() {
@@ -582,7 +878,7 @@ impl Wm {
                 self.running = false;
                 "ok".into()
             }
-            ["help"] => "commands: reload | restart | layout [tiling|monocle|floating|next] | layout-tag | status | workspace <1-9> | focus <next|prev> | scratchpad [name] | close | quit".into(),
+            ["help"] => "commands: reload | restart | layout [tiling|monocle|floating|next] | layout-tag | status [--json] | clients [--json] | subscribe | workspace <1-9> | focus <next|prev|win_id> | scratchpad [name] | close | quit".into(),
             _ => format!("err: unknown command '{}'", cmd),
         }
     }
@@ -1429,6 +1725,9 @@ impl Wm {
             if let Err(err) = self.save_restart_state() {
                 eprintln!("[hexwm] Failed to save restart state: {}", err);
             }
+        }
+        if let Ok(mut subs) = self.ipc_subscribers.lock() {
+            subs.clear();
         }
         let _ = std::fs::remove_file(&self.ipc_path);
         let _ = self.conn.destroy_window(self.wm_check_win);
@@ -3434,6 +3733,34 @@ impl Wm {
     }
 }
 
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn parse_window_id(s: &str) -> Option<Window> {
+    let trimmed = s.trim();
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u32::from_str_radix(hex, 16).ok()
+    } else {
+        trimmed.parse::<u32>().ok()
+    }
+}
+
 fn ipc_socket_path() -> PathBuf {
     if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
         if !dir.is_empty() {
@@ -3447,6 +3774,7 @@ fn start_ipc_server(
     path: PathBuf,
     wake_win: Window,
     wake_atom: Atom,
+    subscribers: std::sync::Arc<std::sync::Mutex<Vec<std::os::unix::net::UnixStream>>>,
 ) -> Result<Receiver<(String, mpsc::Sender<String>)>, Box<dyn Error>> {
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path)?;
@@ -3454,7 +3782,7 @@ fn start_ipc_server(
 
     std::thread::spawn(move || {
         let wake_conn = RustConnection::connect(None).ok().map(|(c, _)| c);
-        for stream in listener.incoming().flatten() {
+        for mut stream in listener.incoming().flatten() {
             let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
             let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
             let mut line = String::new();
@@ -3470,8 +3798,15 @@ fn start_ipc_server(
                 continue;
             }
 
+            let is_subscribe = cmd == "subscribe" || cmd.starts_with("subscribe ");
+            let dispatch_cmd = if is_subscribe {
+                "__subscribe_snapshot".to_string()
+            } else {
+                cmd
+            };
+
             let (resp_tx, resp_rx) = mpsc::channel();
-            if tx.send((cmd, resp_tx)).is_err() {
+            if tx.send((dispatch_cmd, resp_tx)).is_err() {
                 break;
             }
 
@@ -3484,8 +3819,14 @@ fn start_ipc_server(
             let reply = resp_rx
                 .recv_timeout(Duration::from_secs(2))
                 .unwrap_or_else(|_| "err: timeout".into());
-            let mut out = stream;
-            let _ = writeln!(out, "{}", reply);
+
+            if writeln!(stream, "{}", reply).is_ok() && is_subscribe {
+                let _ = stream.set_read_timeout(None);
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
+                if let Ok(mut subs) = subscribers.lock() {
+                    subs.push(stream);
+                }
+            }
         }
     });
 
